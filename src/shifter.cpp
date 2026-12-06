@@ -162,12 +162,14 @@ void Shifter::Process(const float* in_l, const float* in_r,
     const float travel = fade_len * mag;                // delay covered during one crossfade
 
     float lp = m_[(w_ - 1u) & kMask];
+    /* Same buffers for both sides (the shimmer): one channel's work. */
+    const bool mono = (in_l == in_r) && (out_l == out_r);
 
     for (std::size_t i = 0; i < n; i++)
     {
         const float xl = in_l[i], xr = in_r[i];
         l_[w_] = xl;
-        r_[w_] = xr;
+        if (!mono) r_[w_] = xr;
         lp += kMonoLp * (0.5f * (xl + xr) - lp);
         m_[w_] = lp;
         w_ = (w_ + 1u) & kMask;
@@ -189,8 +191,13 @@ void Shifter::Process(const float* in_l, const float* in_r,
             d2_ += rate;
             if (d2_ < kHardMin) d2_ = kHardMin;
             const float g = 0.5f - 0.5f * std::cos(kPi * fade_);
-            out_l[i] = Read(l_, d_) + g * (Read(l_, d2_) - Read(l_, d_));
-            out_r[i] = Read(r_, d_) + g * (Read(r_, d2_) - Read(r_, d_));
+            const float al = Read(l_, d_);
+            out_l[i] = al + g * (Read(l_, d2_) - al);
+            if (!mono)
+            {
+                const float ar = Read(r_, d_);
+                out_r[i] = ar + g * (Read(r_, d2_) - ar);
+            }
             fade_ += fade_inc_;
             if (fade_ >= 1.0f)
             {
@@ -201,7 +208,7 @@ void Shifter::Process(const float* in_l, const float* in_r,
         else
         {
             out_l[i] = Read(l_, d_);
-            out_r[i] = Read(r_, d_);
+            if (!mono) out_r[i] = Read(r_, d_);
         }
     }
 }

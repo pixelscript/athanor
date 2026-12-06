@@ -182,6 +182,29 @@ float Drive::Digital(int level, Chan& c, float x, float a, bool take)
 
 void Drive::Process(float* l, float* r, std::size_t n)
 {
+    /* Off and faded out: the output is the input, so only keep the input
+     * loudness tracked (engaging fades in at a matched level). */
+    if (t_mix_a_ == 0.0f && t_mix_d_ == 0.0f && mix_a_.v <= 1.0e-4f && mix_d_.v <= 1.0e-4f)
+    {
+        for (int k = 0; k < kLevels; k++) lvl_w_[k].v = t_lvl_w_[k];
+        amt_.v = t_amt_; gl_.v = t_gl_; gh_.v = t_gh_;
+        for (auto& c : ch_) { c.sat.Idle(); c.dist.Idle(); c.fuzz.Idle(); c.clip.Idle(); c.fold.Idle(); }
+        float* io[2] = {l, r};
+        for (std::size_t i = 0; i < n; i++)
+        {
+            float ein = 0.0f;
+            for (int c = 0; c < 2; c++)
+            {
+                const float xi = Weigh(io[c][i], ch_[c].wi_hp, ch_[c].wi_sh);
+                ein += xi * xi;
+                ch_[c].tilt.Tick(0.0f);
+                ch_[c].dc.Tick(0.0f);
+            }
+            e_in_ += e_k_ * (ein - e_in_);
+        }
+        was_on_ = false;
+        return;
+    }
     for (std::size_t i = 0; i < n; i++)
     {
         float w[kLevels];
