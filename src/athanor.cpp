@@ -553,6 +553,7 @@ static VirtualButton bVariant[3] = {
 static VirtualButton bDelayDiv = VirtualButton("delay.div", "Delay subdivision")
     .Selector(kDelayNames).Default(kDefaultDelayDiv).Bind(SetDelayDiv);
 static SelectorHandle tunerModeCtl;            /* Settings, Setup page, P2 */
+static KnobHandle     delayReverbCtl;          /* Settings, Setup page, P6: delay into reverb */
 static uint16_t       tunerModeOffset = 0;
 
 /* CV depths: one Settings control per knob (page 2 of the menu, laid out
@@ -579,6 +580,10 @@ static void DeclareState()
     settings.UsePresets(presets);                /*         P3 slot, P4 save / load */
     tunerModeCtl = settings.Page(0).Pot(kPotTopRight).Selector(kTunerNames)
         .Ident("tuner.mode").Name("Tuner mode");
+    delayReverbCtl = settings.Page(0).Pot(kPotBottomRight).Knob().Default(1.0f)
+        .Color(kWhite).Ident("space.delay_reverb").Name("Delay > reverb")
+        .Help("Row 3 delay: how much of the delay also goes into the reverb. "
+              "Fully down is a clean delay, where FEEDBACK only sets the echoes.");
     settings.Page(0).Name("Setup");
     settings.Page(1).Name("CV depth");
     for (uint8_t p = 0; p < 6; p++)
@@ -1459,6 +1464,7 @@ static void AudioCallback(daisy::AudioHandle::InputBuffer  in,
         space.SetDelaySeconds(beatSec * kDelayDivs[div].beats, lastDiv != 0xFF && div != lastDiv);
         lastDiv = div;
     }
+    space.SetDelayReverb(delayReverbCtl.Value());
     if (v3 == 0)
     {
         spaceFbHeld = mod3;

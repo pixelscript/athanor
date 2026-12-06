@@ -197,7 +197,8 @@ class Plate
  *
  *   side -1  reverb only.   amount = send/wet,  modifier = reverb decay
  *   side +1  delay → reverb amount = send/wet,  modifier = delay feedback
- *                           (reverb decay follows it more gently)
+ *                           (reverb decay follows it more gently;
+ *                           SetDelayReverb sets how much reaches the reverb)
  *   side  0  neutral — sends close, but tails keep ringing out naturally.
  *
  * The delay time is set by the caller (J3 clock period, or a fallback).
@@ -210,6 +211,9 @@ class Space
 
     void Init(float sr, float* plate_mem, float* dly_l, float* dly_r);
     void SetParams(int side, float amount, float modifier);
+    /** Delay mode only: how much of the delay (input and echoes) also goes into
+     *  the reverb, 0..1. 0 is a clean delay; 1 (default) is delay into reverb. */
+    void SetDelayReverb(float send) { dly_rev_ = send < 0.0f ? 0.0f : (send > 1.0f ? 1.0f : send); }
     /** Tempo changes glide like tape. With `crossfade` the delay switches to
      *  the new time through a short crossfade instead (no pitch swoop): for
      *  changing subdivision. */
@@ -239,6 +243,7 @@ class Space
     float  t_rev_send_ = 0.0f, t_dly_send_ = 0.0f, t_dly_to_rev_ = 0.0f;
     float  t_dry_ = 1.0f, t_dly_fb_ = 0.0f;
     float  rev_decay_ = 0.6f;
+    float  dly_rev_ = 1.0f;
     int    last_side_ = -1;
 };
 

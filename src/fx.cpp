@@ -235,7 +235,7 @@ void Space::SetParams(int side, float amount, float modifier)
 
     /* Sends: the amount fades the signal INTO the effects. Returns are always
      * open, so when you snap back to the deadband the tails ring out. */
-    t_rev_send_   = (side != 0) ? engage * amount : 0.0f;
+    t_rev_send_   = (side < 0) ? engage * amount : (side > 0) ? engage * amount * dly_rev_ : 0.0f;
     t_dly_send_   = (side > 0)  ? engage * amount : 0.0f;
     t_dry_        = (side != 0) ? 1.0f - 0.65f * amount * amount : 1.0f;
 
@@ -254,7 +254,7 @@ void Space::SetParams(int side, float amount, float modifier)
     {
         rev_decay_     = 0.40f + 0.45f * modifier;
         t_dly_fb_      = 0.98f * modifier;           // very long, but never runs away
-        t_dly_to_rev_  = 1.0f;
+        t_dly_to_rev_  = dly_rev_;                   // 0: clean delay
         plate_.SetDamping(0.40f);
     }
     plate_.SetDecay(rev_decay_);

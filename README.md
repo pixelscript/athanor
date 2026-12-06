@@ -174,7 +174,7 @@ not the volume.
 | Knob | Effect |
 |---|---|
 | SPACE CCW | **Reverb** (Dattorro plate). Turning further sends more signal in and ducks the dry. |
-| SPACE CW | **Delay into reverb**: stereo delay with 25% cross-feed, whose echoes also feed the plate. |
+| SPACE CW | **Delay into reverb**: stereo delay with 25% cross-feed, whose echoes also feed the plate. How much reaches the plate is set by **Delay > reverb** in Settings (page 1, P6): fully down gives a clean delay. |
 | FEEDBACK | In reverb mode it sets the reverb decay (small room up to near-freeze). In delay mode it sets the echo feedback (up to very long), and the reverb decay follows it more gently. |
 
 Snapping SPACE back to neutral **closes the sends but leaves the returns open**, so the tails ring out
@@ -302,14 +302,16 @@ or **B3** leaves.
 
 | Page | P1 | P2 | P3 | P4 | P5 | P6 |
 |---|---|---|---|---|---|---|
-| 1 Setup | LED brightness | Tuner mode | Preset slot | Preset save / load | | |
+| 1 Setup | LED brightness | Tuner mode | Preset slot | Preset save / load | | Delay > reverb |
 | 2 CV depth | J4 > Time | J4 > Mix | J5 > Drive | J5 > Tone | J6 > Space | J6 > Feedback |
 
 - While the menu is open the effects carry on exactly as they were. Afterwards, any knob you turned
   in the menu keeps its effect where it was until you turn the knob back to that position (a dim pip
   shows where the knob is), the same pickup as after setting a CV depth.
-- **What a preset holds:** the three variants, the delay subdivision, the tuner mode, the six CV
-  depths and the brightness. The knob positions are **not** saved: a knob always means what it
+- **Delay > reverb** (default fully up) sets how much of row 3's delay also goes into the reverb.
+  Turn it down for a clean delay, where FEEDBACK only sets the echoes.
+- **What a preset holds:** the three variants, the delay subdivision, the tuner mode, the delay into
+  reverb amount, the six CV depths and the brightness. The knob positions are **not** saved: a knob always means what it
   points at, so throwing one to the top always turns its row off.
 - **Power-on state:** Athanor keeps its current state in **preset slot 2**, writing it 1.5 s after the
   last change (after the take, if you are recording), and loads it at power-on. Slot 1 is where the
