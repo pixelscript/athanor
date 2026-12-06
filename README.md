@@ -20,9 +20,9 @@ engine by Heavylight Industries**. See [Credits](#credits).
 
 Each row has one **amount** knob on the left, one **modifier** knob on the right, a button that steps
 through that row's variants, and a CV input that can modulate either or both knobs. Hold **B1 + B3**
-to record the output to the SD card, press **B1 + B2** to bypass everything, **B2 + B3** to change the
-delay's subdivision, and plug in USB for
-**MIDI clock and CC control**.
+to record the output to the SD card, press **B1 + B2** to bypass everything, hold **B3 and tap B2** to
+change the delay's subdivision, hold **B2 + B3** for two seconds for settings and presets, and plug in
+USB for **MIDI clock and CC control**.
 
 ```
         LEFT (amount)   BUTTON   RIGHT (modifier)        CV in
@@ -46,7 +46,8 @@ Row 3   [P5] SPACE      B3       [P6] FEEDBACK / RATE    J6
 
 A **tap** moves to the row's next variant, wrapping round. The variant changes when you release the
 button. The button LED and that row's rings change colour to show which one you're on. Your
-selections (and CV depths) are saved about 1.5 s after the last change and come back at power-on.
+selections (and CV depths) are saved about 1.5 s after the last change and come back at power-on
+(see [Settings and presets](#settings-and-presets)).
 Switching variants crossfades, so you can do it live.
 
 Signal flow: **In → Speed / Age / Interval → Drive → Space → Out**, in stereo.
@@ -77,8 +78,8 @@ row**, each with its own depth, set like an attenuverter:
 - **Depth range:** at full depth, ±5 V moves the virtual knob half its travel. On an amount knob, a
   bipolar LFO can sweep from one effect, through the bypass deadband, into the other. Both rings
   follow the modulated position, with a dim pip at the physical knob.
-- **Unpatched jacks** contribute nothing, and depths default to off. Depths saved by v0.4 move to
-  the left knobs.
+- **Unpatched jacks** contribute nothing, and depths default to off.
+- The same depths are on page 2 of the Settings menu and in the web programmer.
 
 ## Row 1, variant 1: Speed (Capicola's pitch control)
 
@@ -231,7 +232,7 @@ The first 3 seconds after boot are ignored.
 The effects are bypassed while it is on. Inside the tuner:
 
 - **B1** steps through the three modes in the order below (its colour shows which); the choice is
-  saved.
+  saved. The mode can also be picked in the Settings menu.
 - **B2** mutes or unmutes the output (red when muted).
 - **B3** leaves the tuner. Holding B2 for two seconds again also leaves.
 
@@ -257,20 +258,24 @@ when a note is more than 50 cents out.
 
 ## Two-button presses
 
-Three actions use two buttons at once: **B1 + B2** bypass all, **B2 + B3** delay subdivision, and
-**B1 + B3** (held half a second) record. They work the same way:
+| Buttons | Action |
+|---|---|
+| **B1 + B2** | Bypass all. Fires the moment the second button goes down. |
+| **Hold B3, tap B2** | Next delay subdivision. Fires when B2 is let go, and only for a quick tap. |
+| **B1 + B3**, held half a second | Start / stop recording. |
+| **B2 + B3**, held two seconds | Open the Settings menu. |
 
-- The action fires when the second button goes down. A button that took part never changes its
-  variant when you let go.
-- **Keep one button held and tap the other to repeat the action.** Hold B2 and tap B3 to step through
+- A button that took part in any of these never changes its variant when you let go.
+- **Keep one button held and tap the other to repeat the action.** Hold B3 and tap B2 to step through
   the subdivisions one by one; hold B1 and tap B2 to punch the bypass in and out.
 - Recording still needs the pair held for half a second each time, so it can't be started by a stray
   tap.
 
 ## Delay subdivision
 
-Press **B2 and B3 together** to step the delay to its next subdivision of the beat. It wraps round,
-neither button changes its variant, and the choice is saved.
+**Hold B3 and tap B2** to step the delay to its next subdivision of the beat. It wraps round,
+neither button changes its variant, and the choice is saved. (Holding B2 first and tapping B3 does
+nothing; holding both for two seconds opens the Settings menu.)
 
 | Position | Subdivision | Beats |
 |---|---|---|
@@ -289,6 +294,34 @@ neither button changes its variant, and the choice is saved.
   changes still glide like tape.
 - The beat comes from J3, MIDI clock, or the 375 ms fallback. The chorus, tremolo, phaser and
   flanger rates are not affected.
+
+## Settings and presets
+
+**Hold B2 + B3 for two seconds** to open the Settings menu. **B1** steps through its two pages; **B2**
+or **B3** leaves.
+
+| Page | P1 | P2 | P3 | P4 | P5 | P6 |
+|---|---|---|---|---|---|---|
+| 1 Setup | LED brightness | Tuner mode | Preset slot | Preset save / load | | |
+| 2 CV depth | J4 > Time | J4 > Mix | J5 > Drive | J5 > Tone | J6 > Space | J6 > Feedback |
+
+- While the menu is open the effects carry on exactly as they were. Afterwards, any knob you turned
+  in the menu keeps its effect where it was until you turn the knob back to that position (a dim pip
+  shows where the knob is), the same pickup as after setting a CV depth.
+- **What a preset holds:** the three variants, the delay subdivision, the tuner mode, the six CV
+  depths and the brightness. The knob positions are **not** saved: a knob always means what it
+  points at, so throwing one to the top always turns its row off.
+- **Power-on state:** Athanor keeps its current state in **preset slot 2**, writing it 1.5 s after the
+  last change (after the take, if you are recording), and loads it at power-on. Slot 1 is where the
+  Blas firmware keeps its state, so the two don't disturb each other. If slot 2 holds another
+  firmware's preset, Athanor leaves it alone and stops autosaving until you save an Athanor preset
+  there from the menu.
+- The other slots are ordinary presets. The preset area is shared by all Alchemy firmwares; a slot
+  saved by one is ignored by the others.
+- Plug in USB and the web programmer shows the same settings by name and can save, load, rename and
+  back up presets.
+- Settings saved by v0.6 and earlier are not carried over: the first power-on starts from the
+  defaults.
 
 ## Bypass all
 
@@ -333,7 +366,7 @@ doesn't lurch.
   the knob is), the same pickup used after setting a CV depth. Nothing jumps when you grab a knob.
 - CV still adds on top of a value set by CC.
 - Variants and the delay subdivision chosen by CC aren't written to memory, so automation doesn't wear the flash; the variant
-  you last picked on the panel is what comes back at power-on.
+  you last picked on the panel (or loaded from a preset) is what comes back at power-on.
 
 ## Recording to SD
 
@@ -464,7 +497,7 @@ works for later updates without the button dance.
 | Rate ranges and clock divisions | `RateFor()`, `src/athanor.cpp` |
 | Variant colours | `kLooks`, `src/athanor.cpp` |
 | Reverb / delay voicing | `src/fx.cpp` |
-| Saved variants | one QSPI sector at `0x907FF000` (top of the preset region) |
+| Saved state | SDK presets; the live state autosaves to slot 2 (`kStateSlot`, `src/athanor.cpp`) |
 | Capicola voicing (stretch, grain size, transient threshold, fade, shaper) | `src/stretch_engine.cpp` |
 | Reel inertia (speed row) | `kReelHz`, `kReelDamping`, `src/athanor.cpp` |
 | Interval steps and glide | `kDown` / `kUp`, `kStepHz`, `kStepDamping`, `src/athanor.cpp` |
