@@ -4,7 +4,16 @@
  */
 #include "fx.h"
 
+#include <cstring>
+
 namespace athanor {
+
+namespace {
+constexpr float kShimGain = 1.2f;                  // octave sits under the plate's own tone
+constexpr float kShimLpHz = 3000.0f, kShimHpHz = 250.0f;   // loop band: dark, so octaves don't pierce
+constexpr float kShimThr  = 0.12f;                 // loop level the follower holds to
+constexpr float kShimAtk  = 0.01f, kShimRel = 0.0003f;
+} // namespace
 
 /* ═════════════════════════════════════════════════════════════════════════
  *  Plate
@@ -32,8 +41,16 @@ void InitLine(DelayLine& d, Arena& a, uint32_t need)
 }
 } // namespace
 
+void Plate::Clear()
+{
+    if (!mem_) return;
+    std::memset(mem_, 0, kMemFloats * sizeof(float));
+    bw_z_ = damp_z1_ = damp_z2_ = fb_l_ = fb_r_ = 0.0f;
+}
+
 void Plate::Init(float sr, float* mem)
 {
+    mem_   = mem;
     sr_    = sr;
     scale_ = sr / 29761.0f;
     Arena a{mem, 0, kMemFloats};
@@ -161,6 +178,95 @@ inline float LoopClip(float x)
 }
 } // namespace
 
+/* ── Room ──────────────────────────────────────────────────────────── */
+
+namespace {
+constexpr float kRoomLineMs[8] = {23.1f, 27.7f, 31.3f, 36.7f, 41.9f, 47.3f, 53.9f, 61.1f};
+constexpr float kRoomErL[6]    = {4.3f, 7.9f, 11.3f, 16.1f, 21.7f, 28.9f};
+constexpr float kRoomErR[6]    = {5.1f, 9.1f, 13.7f, 17.9f, 24.1f, 31.3f};
+constexpr float kRoomErG[6]    = {0.80f, -0.62f, 0.50f, -0.40f, 0.31f, -0.24f};
+constexpr float kRoomInj[8]    = {1.0f, -1.0f, 1.0f, 1.0f, -1.0f, 1.0f, -1.0f, -1.0f};
+} // namespace
+
+void Room::Init(float sr, float* mem)
+{
+    sr_  = sr;
+    mem_ = mem;
+    /* Lengths are set at up to 48 kHz so they always fit the memory. */
+    const float fs = sr < 48000.0f ? sr : 48000.0f;
+    auto samples = [&](float ms, uint32_t max) {
+        uint32_t v = (uint32_t)(ms * 0.001f * fs);
+        return v < 2u ? 2u : (v > max ? max : v);
+    };
+    float* p = mem;
+    er_ = p; p += kErSize; erw_ = 0;
+    for (int k = 0; k < 6; k++) { tap_l_[k] = samples(kRoomErL[k], kErSize - 1); tap_r_[k] = samples(kRoomErR[k], kErSize - 1); }
+    const float diff_ms[2] = {3.1f, 7.3f};
+    for (int k = 0; k < 2; k++) { diff_[k].buf = p; diff_[k].len = samples(diff_ms[k], 512); p += diff_[k].len; }
+    for (int k = 0; k < 8; k++) { line_[k].buf = p; line_[k].len = samples(kRoomLineMs[k], 3000); p += line_[k].len; }
+    Clear();
+    SetDampingHz(5000.0f);
+    rt_ = -1.0f;
+    SetDecay(0.8f);
+}
+
+void Room::Clear()
+{
+    if (!mem_) return;
+    std::memset(mem_, 0, kMemFloats * sizeof(float));
+    for (int k = 0; k < 8; k++) { damp_[k] = 0.0f; line_[k].p = 0; }
+    for (auto& d : diff_) d.p = 0;
+}
+
+void Room::SetDecay(float rt60)
+{
+    if (std::fabs(rt60 - rt_) < 1.0e-3f) return;
+    rt_ = rt60;
+    for (int k = 0; k < 8; k++) g_[k] = std::pow(10.0f, -3.0f * (float)line_[k].len / (rt60 * sr_));
+}
+
+void Room::Tick(float in, float& out_l, float& out_r)
+{
+    constexpr uint32_t m = kErSize - 1u;
+    float el = 0.0f, er = 0.0f;
+    for (int k = 0; k < 6; k++)
+    {
+        el += kRoomErG[k] * er_[(erw_ - tap_l_[k]) & m];
+        er += kRoomErG[k] * er_[(erw_ - tap_r_[k]) & m];
+    }
+    er_[erw_] = in;
+    erw_ = (erw_ + 1u) & m;
+
+    /* Two allpass diffusers (g 0.6) on the way into the network. */
+    float x = 0.5f * in + 0.25f * (el + er);
+    for (auto& d : diff_)
+    {
+        const float z = d.buf[d.p];
+        const float v = x + 0.6f * z;
+        d.buf[d.p] = v;
+        if (++d.p >= d.len) d.p = 0;
+        x = z - 0.6f * v;
+    }
+
+    float dd[8], sum = 0.0f;
+    for (int k = 0; k < 8; k++)
+    {
+        damp_[k] += damp_a_ * (line_[k].buf[line_[k].p] - damp_[k]);
+        dd[k] = damp_[k] * g_[k];
+        sum += dd[k];
+    }
+    sum *= 0.25f;   // Householder, N = 8
+    for (int k = 0; k < 8; k++)
+    {
+        Ring& r = line_[k];
+        r.buf[r.p] = dd[k] - sum + kRoomInj[k] * x;
+        if (++r.p >= r.len) r.p = 0;
+    }
+
+    out_l = 1.25f * el + 1.1f * (dd[0] - dd[2] + dd[4] - dd[6]);
+    out_r = 1.25f * er + 1.1f * (dd[1] - dd[3] + dd[5] - dd[7]);
+}
+
 void Space::Init(float sr, float* plate_mem, float* dly_l, float* dly_r)
 {
     sr_ = sr;
@@ -187,6 +293,13 @@ void Space::Init(float sr, float* plate_mem, float* dly_l, float* dly_r)
     dly_to_rev_.Init(0.0f, k);
     dry_.Init(1.0f, k);
     dly_fb_.Init(0.0f, k);
+    shim_g_.Init(0.0f, 1.0f - std::exp(-1.0f / (0.05f * sr)));
+    sw_step_ = 1.0f / (0.1f * sr);   // 100 ms type-change fade out
+    sw_up_   = 1.0f / (0.03f * sr);  // then 30 ms in
+    cur_rev_ = 0;
+    sw_gain_ = 1.0f;
+    shim_lp_.SetHz(kShimLpHz, sr);
+    shim_hp_.SetHz(kShimHpHz, sr);
 }
 
 void Space::SetDelaySeconds(float s, bool crossfade)
@@ -228,6 +341,7 @@ void Space::StartCrossfade(float target)
     dly_target_ = target;
 }
 
+
 void Space::SetParams(int side, float amount, float modifier)
 {
     amount   = Clamp(amount, 0.0f, 1.0f);
@@ -259,16 +373,50 @@ void Space::SetParams(int side, float amount, float modifier)
         plate_.SetDamping(0.40f + tone_off_);
     }
     plate_.SetDecay(rev_decay_);
+    shim_amt_ = kShimGain * std::sqrt(1.0f - rev_decay_);
+    if (has_room_)
+    {
+        const float x = Clamp((rev_decay_ - 0.30f) / 0.67f, 0.0f, 1.0f);
+        room_.SetDecay(0.25f * std::pow(12.0f, x));   // 0.25 .. 3 s
+    }
 }
+
+namespace {
+inline float OnePoleA(float hz, float sr) { return 1.0f - std::exp(-2.0f * kPi * hz / sr); }
+} // namespace
 
 void Space::SetDelayTone(float k)
 {
     k = Clamp(k, 0.0f, 1.0f);
+    if (k == dtone_k_) return;
+    dtone_k_ = k;
     float hz = 5500.0f * std::exp2((k - 0.5f) * 4.0f);   // ~1.4 kHz .. top of the band
     if (hz > 0.45f * sr_) hz = 0.45f * sr_;
-    if (hz == dly_hz_) return;
     dly_hz_ = hz;
     for (int i = 0; i < 2; i++) dl_lp_[i].SetHz(hz, sr_);
+    /* Past noon, more on what enters the line (first echo too): dark adds
+     * a two-pole low-pass down to 600 Hz, bright a low cut up to 900 Hz. */
+    dtone_ = (k != 0.5f);
+    const float u = 2.0f * std::fabs(k - 0.5f);
+    dlp_a_ = (k < 0.5f) ? OnePoleA(5500.0f * std::exp2(-u * 3.2f), sr_) : 1.0f;
+    dhp_a_ = (k > 0.5f) ? OnePoleA(900.0f * u * std::sqrt(u), sr_) : 0.0f;
+}
+
+void Space::SetReverbTone(float k)
+{
+    k = Clamp(k, 0.0f, 1.0f);
+    if (k == rtone_k_) return;
+    rtone_k_ = k;
+    tone_off_ = (0.5f - k) * 0.6f;
+    rtone_ = (k != 0.5f);
+    const float u = 2.0f * std::fabs(k - 0.5f);
+    /* Dark: two-pole low-pass on the wet, 20 kHz down to ~900 Hz.
+     * Bright: up to +8 dB shelf above ~3 kHz and a low cut up to 750 Hz. */
+    rlp_a_    = (k < 0.5f) ? OnePoleA(20000.0f * std::exp2(-u * 4.47f), sr_) : 1.0f;
+    rshelf_   = (k > 0.5f) ? 1.5f * u : 0.0f;
+    rshelf_a_ = OnePoleA(3000.0f, sr_);
+    rhp_a_    = (k > 0.5f) ? OnePoleA(150.0f + 600.0f * u, sr_) : 0.0f;
+    room_.SetDampingHz(5000.0f * std::exp2((k - 0.5f) * 3.0f));
 }
 
 void Space::SetPreDelay(float sec)
@@ -282,9 +430,13 @@ void Space::SetPreDelay(float sec)
     pre_x_tap_ = (has_pre_x_ && s > own) ? s - own : 0u;
 }
 
-void Space::Process(float* l, float* r, std::size_t n)
+
+void Space::Process(float* l, float* r, std::size_t n, const float* clean_l, const float* clean_r)
 {
-    float pk = 0.0f;
+    float pk = 0.0f, dpk = 0.0f;
+    /* Delay unused (no send, echoes died away): skip it, writing silence so
+     * nothing stale comes back when it's used again. */
+    const bool dly_idle = t_dly_send_ == 0.0f && dly_send_.v < 1.0e-6f && xf_ == 0.0f && dly_quiet_ > 0u;
     for (std::size_t i = 0; i < n; i++)
     {
         const float rs  = rev_send_.Tick(t_rev_send_);
@@ -294,10 +446,17 @@ void Space::Process(float* l, float* r, std::size_t n)
         const float fb  = dly_fb_.Tick(t_dly_fb_);
         float dt = dly_time_.Tick(dly_target_);
         if (dt > (float)(kDelayFloats - 4)) dt = (float)(kDelayFloats - 4);
-
+        float yl = 0.0f, yr = 0.0f;
+        if (dly_idle)
+        {
+            dl_[0].Write(0.0f);
+            dl_[1].Write(0.0f);
+        }
+        else
+        {
         /* Stereo delay, 25% cross-feed in the loop for width. */
-        float yl = dl_[0].TapF(dt);
-        float yr = dl_[1].TapF(dt);
+        yl = dl_[0].TapF(dt);
+        yr = dl_[1].TapF(dt);
         if (xf_ > 0.0f)
         {
             const float g = xf_ * xf_ * (3.0f - 2.0f * xf_);   // smooth old-tap weight
@@ -334,27 +493,100 @@ void Space::Process(float* l, float* r, std::size_t n)
             inl = (l[i] + r[i]) * ds;
             inr = 0.0f;
         }
-        dl_[0].Write(LoopClip(inl + fl * fb));
-        dl_[1].Write(LoopClip(inr + fr * fb));
+        float vl = inl + fl * fb, vr = inr + fr * fb;
+        if (dtone_)
+        {
+            float* v[2] = {&vl, &vr};
+            for (int c = 0; c < 2; c++)
+            {
+                float x = *v[c];
+                dlp_z_[c][0] += dlp_a_ * (x - dlp_z_[c][0]);
+                dlp_z_[c][1] += dlp_a_ * (dlp_z_[c][0] - dlp_z_[c][1]);
+                x = dlp_z_[c][1];
+                dhp_z_[c] += dhp_a_ * (x - dhp_z_[c]);
+                *v[c] = x - dhp_z_[c];
+            }
+        }
+        dl_[0].Write(LoopClip(vl));
+        dl_[1].Write(LoopClip(vr));
+        dpk = std::fmax(dpk, std::fabs(yl) + std::fabs(yr));
+        }
 
         /* Plate: mono-summed send plus the echoes (in delay mode). */
         float rin = 0.5f * (l[i] + r[i]) * rs + 0.25f * (yl + yr) * dtr;
         rin -= rev_hp_.Tick(rin);   // low cut into the plate: no boomy build-up
+        if (rtone_) { rhp_z_ += rhp_a_ * (rin - rhp_z_); rin -= rhp_z_; }
         if (has_pre_x_)
         {
             pre_x_.Write(rin);                      // always fed: no stale audio on change
             if (pre_x_tap_) rin = pre_x_.Tap(pre_x_tap_);
         }
+        /* Shimmer: the tail, pitched up a block ago, back into the plate.
+         * Less gain at long decays, and a level follower, keep it bounded. */
+        const bool  blk = i < kMaxBlock;
+        const float g   = shim_g_.Tick(rev_type_ == 1 ? 1.0f : 0.0f);
+        /* Plate <-> room: fade the running one out with no new input, then
+         * clear the other and start it. Never both at once. */
+        if ((rev_type_ == 2 ? 1 : 0) != cur_rev_)
+        {
+            rin = 0.0f;
+            sw_gain_ -= sw_step_;
+            if (sw_gain_ <= 0.0f)
+            {
+                cur_rev_ ^= 1;
+                if (cur_rev_) room_.Clear(); else plate_.Clear();
+                sw_gain_ = 1.0f;
+                sw_in_   = 0.0f;
+            }
+        }
+        else if (sw_in_ < 1.0f)
+        {
+            /* The new one's input fades in (~30 ms): an abrupt start would
+             * echo as a click at every reflection. */
+            sw_in_ += sw_up_;
+            if (sw_in_ > 1.0f) sw_in_ = 1.0f;
+            rin *= sw_in_;
+        }
+        const bool room = cur_rev_ == 1;
+        float pin = rin;
+        if (g > 0.0f && blk)
+        {
+            float s = shim_lp_.Tick(shim_ret_[i]);
+            s -= shim_hp_.Tick(s);
+            const float a = std::fabs(s);
+            shim_env_ += (a > shim_env_ ? kShimAtk : kShimRel) * (a - shim_env_);
+            const float duck = shim_env_ > kShimThr ? kShimThr / shim_env_ : 1.0f;
+            pin += LoopClip(s * g * duck * shim_amt_);
+        }
         float rl, rr;
-        plate_.Tick(rin, rl, rr);
+        if (room) room_.Tick(rin, rl, rr);
+        else      plate_.Tick(pin, rl, rr);
+        if (sw_gain_ < 1.0f) { rl *= sw_gain_; rr *= sw_gain_; }
+        if (blk) shim_send_[i] = 0.5f * (rl + rr);
+        if (rtone_)
+        {
+            float* v[2] = {&rl, &rr};
+            for (int c = 0; c < 2; c++)
+            {
+                float x = *v[c];
+                rlp_z_[c][0] += rlp_a_ * (x - rlp_z_[c][0]);
+                rlp_z_[c][1] += rlp_a_ * (rlp_z_[c][0] - rlp_z_[c][1]);
+                x = rlp_z_[c][1];
+                rshelf_z_[c] += rshelf_a_ * (x - rshelf_z_[c]);
+                *v[c] = x + rshelf_ * (x - rshelf_z_[c]);
+            }
+        }
 
         const float wl = 0.6f * yl + rl;
         const float wr = 0.6f * yr + rr;
         pk = std::fmax(pk, std::fmax(std::fabs(wl), std::fabs(wr)));
-        l[i] = l[i] * dry + wl;
-        r[i] = r[i] * dry + wr;
+        const float xl = clean_l ? l[i] - clean_l[i] : l[i];
+        const float xr = clean_r ? r[i] - clean_r[i] : r[i];
+        l[i] = xl * dry + wl;
+        r[i] = xr * dry + wr;
     }
     wet_peak_ = pk;
+    if (!dly_idle) dly_quiet_ = (dpk < 1.0e-5f) ? dly_quiet_ + 1u : 0u;
 }
 
 } // namespace athanor

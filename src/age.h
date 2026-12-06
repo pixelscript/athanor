@@ -25,9 +25,9 @@ class Age
     void Init(float sr, float* mem);
     /** side -1 tape / +1 vinyl / 0 bypass; amount 0..1; modifier 0..1. */
     void SetParams(int side, float amount, float modifier);
-    /** Noise levels, 1 = the original amount (0 silent, up to 2x).
-     *  Tape: hiss. Vinyl: crackle, clicks and hiss. */
-    void SetNoise(float tape, float vinyl) { tape_noise_ = tape; vinyl_noise_ = vinyl; }
+    /** Hiss level for tape and vinyl, 1 = the original (0 none, up to 2x).
+     *  Vinyl crackle and clicks are not affected. */
+    void SetHiss(float h) { hiss_ = h; }
     void Process(float* l, float* r, std::size_t n);
     bool Busy() const { return mix_t_.v > 1.0e-5f || mix_v_.v > 1.0e-5f
                             || t_mix_t_ > 0.0f || t_mix_v_ > 0.0f; }
@@ -42,7 +42,7 @@ class Age
     };
 
     float  sr_ = 48000.0f;
-    float  tape_noise_ = 1.0f, vinyl_noise_ = 1.0f;
+    float  hiss_ = 1.0f;
     float* buf_[2] = {nullptr, nullptr};   // caller-owned (SDRAM)
     Chan   ch_[2];
     Rng    rng_;

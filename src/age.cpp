@@ -121,7 +121,7 @@ void Age::Process(float* l, float* r, std::size_t n)
                 float y = level * comp * Ss(g * ch.wow.TapF(d));
                 y += 0.45f * a * ch.t_bump.Tick(y);                       // head bump
                 y = ch.t_hf2.Tick(ch.t_hf1.Tick(y));                      // HF loss
-                y += 0.0015f * a * rng_.Next() * tape_noise_;             // hiss
+                y += 0.0015f * a * rng_.Next() * hiss_;             // hiss
                 wet[c] += mt * y;
             }
         }
@@ -153,7 +153,7 @@ void Age::Process(float* l, float* r, std::size_t n)
                 const float cl = ch.v_click_lp.Tick(ch.click);
                 ch.click *= 0.55f;                                        // ~0.1 ms pops
                 const float hiss = ch.v_hiss.Tick(rng_.Next()) * (0.0012f * a + 0.014f * m);
-                y[c] = v + cl * vinyl_noise_ + hiss * vinyl_noise_;
+                y[c] = v + cl + hiss * hiss_;
             }
             big_click_ = 0.0f;
             /* Mono-ing with age (old records, worn styli). */

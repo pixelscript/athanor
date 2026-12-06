@@ -112,8 +112,8 @@ artefacts knob.
 | AMOUNT | Saturation, head bump, high-frequency loss, a touch of wow and hiss | Narrower bandwidth (bass and treble roll-off), mono-ing, warmth, off-centre warp, a light crackle floor and hiss |
 | MIX | **More wow and flutter**: slow, irregular wow plus capstan flutter, with level wobble and the odd dropout near the top. Pitch swing goes from nothing, to about ±65 cents halfway, to over a semitone at full. | **More hiss, crackle and clicks** |
 
-**Tape noise** and **Vinyl noise** in Settings (page 3) set how loud the hiss (tape) and the crackle,
-clicks and hiss (vinyl) are: off up to double, noon as designed.
+**Hiss** in Settings (page 3) sets the tape and vinyl hiss together: off up to double, noon as
+designed. Vinyl crackle and clicks aren't affected, so vinyl with no hiss still crackles.
 
 The Speed engine keeps recording in the background, so switching back to it is instant.
 
@@ -176,7 +176,7 @@ not the volume.
 
 | Knob | Effect |
 |---|---|
-| SPACE CCW | **Reverb** (Dattorro plate). Turning further sends more signal in and ducks the dry. |
+| SPACE CCW | **Reverb** (Dattorro plate). Turning further sends more signal in and ducks the dry. **Reverb type** in Settings (page 3): **Plate**; **Shimmer**, the plate with a soft octave fed back in, so the tail grows a halo above the note (kept under the plate's own tone, longer decays shimmer for longer); or **Room**, shorter and denser, FEEDBACK taking its decay from about 0.25 to 3 s. Switching between plate and room fades the old tail out over 100 ms, then the new reverb starts (the two never run at once, which keeps the CPU load steady). |
 | SPACE CW | **Delay into reverb**: stereo delay with 25% cross-feed, whose echoes also feed the plate. Settings page 2 shapes it: **Delay > reverb** (fully down is a clean delay), the repeats' **tone**, **stereo** (independent, cross-feed or ping-pong) and the **free** time with no clock. |
 | FEEDBACK | In reverb mode it sets the reverb decay (small room up to near-freeze). In delay mode it sets the echo feedback (up to very long), and the reverb decay follows it more gently. |
 
@@ -308,7 +308,7 @@ or **B3** leaves.
 |---|---|---|---|---|---|---|
 | 1 Setup | LED brightness | Tuner mode | Preset slot | Preset save / load | Mono input | Kill dry |
 | 2 Delay | Delay > reverb | Delay tone | Delay stereo | Free time | Clock in | |
-| 3 More | Tape noise | Vinyl noise | Reverb pre-delay | Reverb tone | Record | Bypass tails |
+| 3 More | Hiss | Reverb type | Reverb pre-delay | Reverb tone | Record | Bypass tails |
 | 4 CV depth | J4 > Time | J4 > Mix | J5 > Drive | J5 > Tone | J6 > Space | J6 > Feedback |
 
 Defaults leave Athanor sounding exactly as before:
@@ -316,15 +316,16 @@ Defaults leave Athanor sounding exactly as before:
 | Setting | Range | Default |
 |---|---|---|
 | Mono input | Off / On: J1 feeds both channels | Off |
-| Kill dry | Off / On: with row 3 on reverb / delay, only the effect comes out (send / return) | Off |
+| Kill dry | Off / On: the untouched input is removed, for a send / return. Effects still come out: row 1's shifted signal, and anything tape / vinyl, drive, chorus or phaser is doing (these reshape the whole signal, so while one is engaged all of it counts as effect). Reverb and delay tails stay. | Off |
 | Delay > reverb | clean delay ... delay into reverb | fully up |
-| Delay tone | dark ... bright repeats (each repeat is filtered, so dark ones get murkier) | noon |
+| Delay tone | dark (down to ~600 Hz, each repeat murkier) ... bright (thin, low end cut) | noon |
 | Delay stereo | Independent / Cross-feed / Ping-pong | Cross-feed |
 | Free time | delay time with no clock, 50 ms ... 2.5 s | 375 ms (noon) |
 | Clock in | J3 pulses per beat: Auto (1 or 24) / 1 / 2 / 4 / 24 | Auto |
-| Tape noise, Vinyl noise | off ... double | noon |
+| Hiss | tape and vinyl hiss, off ... double (crackle stays) | noon |
+| Reverb type | Plate / Shimmer (soft octave above) / Room | Plate |
 | Reverb pre-delay | 0 ... 100 ms | 12 ms |
-| Reverb tone | dark ... bright | noon |
+| Reverb tone | dark (down to ~900 Hz) ... bright (top lifted, low end cut) | noon |
 | Record | Post FX (what you hear) / Pre FX (the input, for re-amping) | Post FX |
 | Bypass tails | Ring out / Cut (bypass all crossfades straight to the dry input) | Ring out |
 

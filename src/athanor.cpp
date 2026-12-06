@@ -561,8 +561,8 @@ static KnobHandle     delayToneCtl;            /* Delay P2: repeats dark..bright
 static SelectorHandle delayStereoCtl;          /* Delay P3: independent / cross / ping-pong */
 static KnobHandle     freeTimeCtl;             /* Delay P4: delay time with no clock  */
 static SelectorHandle clockPpqnCtl;            /* Delay P5: J3 pulses per beat        */
-static KnobHandle     tapeNoiseCtl;            /* More P1 */
-static KnobHandle     vinylNoiseCtl;           /* More P2 */
+static KnobHandle     hissCtl;                 /* More P1: tape + vinyl hiss */
+static SelectorHandle reverbTypeCtl;           /* More P2 */
 static KnobHandle     preDelayCtl;             /* More P3: reverb pre-delay 0..100 ms */
 static KnobHandle     reverbToneCtl;           /* More P4 */
 static SelectorHandle recordPointCtl;          /* More P5: post / pre FX              */
@@ -574,6 +574,7 @@ static const char* const kPpqnNames[5]    = {"Auto (1 / 24)", "1", "2", "4", "24
 static constexpr int     kPpqnValues[5]   = {0, 1, 2, 4, 24};
 static const char* const kRecordNames[2]  = {"Post FX", "Pre FX"};
 static const char* const kTailNames[2]    = {"Ring out", "Cut"};
+static const char* const kReverbTypeNames[3] = {"Plate", "Shimmer", "Room"};
 static uint16_t       tunerModeOffset = 0;
 
 /* CV depths: one Settings control per knob (page 2 of the menu, laid out
@@ -605,7 +606,7 @@ static void DeclareState()
         .Help("On: J1 feeds both channels, for a mono source.");
     killDryCtl = settings.Page(0).Pot(kPotBottomRight).Selector(kOffOn).Default(0)
         .Ident("out.kill_dry").Name("Kill dry")
-        .Help("On: with row 3 on reverb / delay, only the effect comes out (for a send / return).");
+        .Help("On: the untouched input is removed; effects and tails still come out (for a send / return).");
     settings.Page(0).Name("Setup");
 
     delayReverbCtl = settings.Page(1).Pot(kPotTopLeft).Knob().Default(1.0f)
@@ -625,12 +626,12 @@ static void DeclareState()
         .Help("J3 pulses per beat. Auto tells 1 from 24.");
     settings.Page(1).Name("Delay");
 
-    tapeNoiseCtl = settings.Page(2).Pot(kPotTopLeft).Knob().Default(0.5f)
-        .Color(kWhite).Ident("age.tape_noise").Name("Tape noise")
-        .Help("Tape hiss: off to double. Noon is the original.");
-    vinylNoiseCtl = settings.Page(2).Pot(kPotTopRight).Knob().Default(0.5f)
-        .Color(kWhite).Ident("age.vinyl_noise").Name("Vinyl noise")
-        .Help("Vinyl crackle, clicks and hiss: off to double. Noon is the original.");
+    hissCtl = settings.Page(2).Pot(kPotTopLeft).Knob().Default(0.5f)
+        .Color(kWhite).Ident("age.hiss").Name("Hiss")
+        .Help("Tape and vinyl hiss: off to double. Noon is the original. Crackle stays.");
+    reverbTypeCtl = settings.Page(2).Pot(kPotTopRight).Selector(kReverbTypeNames).Default(0)
+        .Ident("space.reverb_type").Name("Reverb type")
+        .Help("Plate; Shimmer (plate with a soft octave above as it rings); Room (shorter, denser).");
     preDelayCtl = settings.Page(2).Pot(kPotMiddleLeft).Knob().Default(0.12f)
         .Color(kWhite).Ident("space.pre_delay").Name("Reverb pre-delay")
         .Help("0 to 100 ms before the reverb starts. Default 12 ms.");
@@ -696,6 +697,7 @@ static constexpr uint16_t kBlock = 64;
 
 static athanor::StretchEngine stretch;
 static athanor::Shifter       shifter;      // Interval: time-locked pitch shifter
+static athanor::Shifter       shimmer;      // reverb shimmer: pitches the tail back into the plate
 static athanor::Age           age;
 static athanor::Drive         drive;
 static athanor::Space         space;
@@ -712,6 +714,9 @@ static float DSY_SDRAM_BSS preDelayMem[athanor::Space::kPreDelayFloats];
 static float DSY_SDRAM_BSS chorusMem[2 * athanor::ChorusTrem::kFloats];
 static float DSY_SDRAM_BSS phaserMem[2 * athanor::PhaserFlanger::kFloats];
 static float DSY_SDRAM_BSS shiftMem[athanor::Shifter::kMemFloats];
+static float DSY_SDRAM_BSS shimMem[athanor::Shifter::kMemFloats];
+/* The room reads 20+ places per sample: internal RAM, not SDRAM. */
+static float __attribute__((section(".axi_bss"), aligned(4))) roomMem[athanor::Room::kMemFloats];
 static float DSY_SDRAM_BSS tunerMem[athanor::Tuner::kMemFloats];
 
 namespace crash = athanor::crash;
@@ -1470,7 +1475,6 @@ static void AudioCallback(daisy::AudioHandle::InputBuffer  in,
     static float wl[kBlock], wr[kBlock];
     float*       bl = out[0];
     float*       br = out[1];
-    stretch.Process(inL, inR, wl, wr, n);   // always runs: keeps its history live
 
     /* Both engines always have live history (the shifter is fed even when it
      * isn't heard), and switching between Speed and Interval crossfades
@@ -1481,6 +1485,10 @@ static void AudioCallback(daisy::AudioHandle::InputBuffer  in,
     const float  ivFrom = ivMix;
     ivMix = Clamp(ivMix + (interval ? 1.0f : -1.0f) * (1.0f / 15.0f), 0.0f, 1.0f);
     const bool   shifting = (ivFrom > 0.0f) || (ivMix > 0.0f);
+
+    /* Capicola always keeps its history, but only renders when it's heard. */
+    const bool stretchHeard = wet > 1.0e-5f && (ivFrom < 1.0f || ivMix < 1.0f);
+    stretch.Process(inL, inR, wl, wr, n, stretchHeard);
     if (shifting) shifter.Process(inL, inR, sl, sr2, n);
     else          shifter.Feed(inL, inR, n);
     const float ivStep = (ivMix - ivFrom) / (float)n;
@@ -1498,7 +1506,7 @@ static void AudioCallback(daisy::AudioHandle::InputBuffer  in,
     }
 
     crash::Mark(crash::kAudioAge);
-    age.SetNoise(2.0f * tapeNoiseCtl.Value(), 2.0f * vinylNoiseCtl.Value());
+    age.SetHiss(2.0f * hissCtl.Value());
     age.SetParams((v1 == 1) ? tSide : 0, tAmt, mod1);
     if (age.Busy()) age.Process(bl, br, n);
 
@@ -1541,26 +1549,56 @@ static void AudioCallback(daisy::AudioHandle::InputBuffer  in,
     space.SetDelayStereo(delayStereoCtl.Value());
     space.SetPreDelay(0.1f * preDelayCtl.Value());
     space.SetReverbTone(reverbToneCtl.Value());
-    space.SetKillDry(killDryCtl.Value() == 1u && v3 == 0);   // reverb / delay only
+    space.SetReverbType(reverbTypeCtl.Value());
+
+    /* Kill dry: take out only the untouched input (what row 1 lets through
+     * clean). Tape / vinyl, drive, chorus and phaser reshape the whole signal,
+     * so while one is engaged its output counts as effect and stays. */
+    static float cleanL[kBlock], cleanR[kBlock];
+    static float killSm = 0.0f;
+    const bool  insert  = (v1 == 1 && tSide != 0) || dSide != 0 || ((v3 == 1 || v3 == 2) && sSide != 0);
+    const float killTgt = (killDryCtl.Value() == 1u && !insert) ? 1.0f : 0.0f;
+    const bool  killing = killTgt > 0.0f || killSm > 0.0f;
+    if (killing)
+    {
+        const float k = 1.0f / (0.02f * sr);   // ~20 ms
+        for (size_t i = 0; i < n; i++)
+        {
+            killSm += k * (killTgt - killSm);
+            if (killSm < 1.0e-4f && killTgt == 0.0f) killSm = 0.0f;
+            cleanL[i] = killSm * (1.0f - wet) * inL[i];
+            cleanR[i] = killSm * (1.0f - wet) * inR[i];
+        }
+    }
     if (v3 == 0)
     {
         spaceFbHeld = mod3;
         space.SetParams(sSide, sAmt, mod3);
-        spaceAsleep = false;
-        spaceQuiet  = 0;
+        if (sSide != 0) { spaceAsleep = false; spaceQuiet = 0; }
     }
     else
         space.SetParams(0, 0.0f, spaceFbHeld);   // sends closed, tails ring out
     if (!spaceAsleep)
     {
-        space.Process(bl, br, n);
-        if (v3 != 0)
+        space.Process(bl, br, n, killing ? cleanL : nullptr, killing ? cleanR : nullptr);
+        if (space.ShimmerActive())
         {
-            /* Sleep once the tail has been below -80 dB for a second. */
+            shimmer.SetRatio(space.ShimmerRatio());
+            shimmer.Process(space.ShimmerSend(), space.ShimmerSend(),
+                            space.ShimmerReturn(), space.ShimmerReturn(), n);
+        }
+        else
+            shimmer.Feed(space.ShimmerSend(), space.ShimmerSend(), n);
+        if (v3 != 0 || sSide == 0)
+        {
+            /* Nothing new going in: sleep once the tail has been below
+             * -80 dB for a second. */
             spaceQuiet = (space.WetPeak() < 1.0e-4f) ? spaceQuiet + 1u : 0u;
             if (spaceQuiet > (uint32_t)(sr / (float)kBlock)) spaceAsleep = true;
         }
     }
+    else if (killing)
+        for (size_t i = 0; i < n; i++) { bl[i] -= cleanL[i]; br[i] -= cleanR[i]; }
 
     for (size_t i = 0; i < n; i++)
     {
@@ -1711,11 +1749,13 @@ int main()
     crash::Mark(crash::kDriveInit);
     space.Init(sr, plateMem, delayL, delayR);
     space.UsePreDelayMemory(preDelayMem);
+    space.UseRoomMemory(roomMem);
     crash::Mark(crash::kSpaceInit);
     chorusTrem.Init(sr, chorusMem);
     crash::Mark(crash::kChorusInit);
     phaserFlanger.Init(sr, phaserMem);
     shifter.Init(sr, shiftMem);
+    shimmer.Init(sr, shimMem);
     tuner.Init(sr, tunerMem);
     crash::Mark(crash::kPhaserInit);
 

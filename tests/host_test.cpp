@@ -9,6 +9,7 @@
 #include "age.h"
 #include "modfx.h"
 #include "stretch_engine.h"
+#include "shifter.h"
 #include "clock_in.h"
 using namespace athanor;
 static float plate[Plate::kMemFloats], dl[Space::kDelayFloats], dr[Space::kDelayFloats];
@@ -171,7 +172,10 @@ __attribute__((destructor(200))) static void SettingsChecks()
     auto ya = Impulse(a, +1, 0.8f, 0.6f, 0.1f, 0.3f), yb = Impulse(b, +1, 0.8f, 0.6f, 0.1f, 0.3f);
     const double ra = HfEnergy(ya, 0.19f, 0.23f) / Energy(ya, 0.19f, 0.23f), rb = HfEnergy(yb, 0.19f, 0.23f) / Energy(yb, 0.19f, 0.23f);
     printf("    2nd echo brightness (HF/energy): dark %.3g, bright %.3g\n", ra, rb);
-    Check(rb > 3.0 * ra, "delay tone: bright repeats have clearly more top than dark");
+    Check(rb > 100.0 * ra, "delay tone: bright repeats have far more top than dark");
+    const double fa = HfEnergy(ya, 0.09f, 0.13f) / Energy(ya, 0.09f, 0.13f), fb = HfEnergy(yb, 0.09f, 0.13f) / Energy(yb, 0.09f, 0.13f);
+    printf("    1st echo brightness: dark %.3g, bright %.3g\n", fa, fb);
+    Check(fb > 10.0 * fa, "delay tone: the first echo is shaped too");
   }
   { // stereo modes, impulse in the left only, clean delay, feedback for a second repeat
     Space a; a.Init(SR, pl2, dl2, dr2); a.SetDelayReverb(0); a.SetDelayStereo(0);
@@ -189,6 +193,20 @@ __attribute__((destructor(200))) static void SettingsChecks()
     printf("    kill dry: first sample %.3g, reverb energy %.3g\n", ya[0], Energy(ya, 0.03f, 0.5f));
     Check(fabs(ya[0]) < 1e-6 && Energy(ya, 0.03f, 0.5f) > 1e-3, "kill dry: no dry signal, reverb remains");
   }
+  { // kill dry with a clean part: only that part leaves the dry path
+    auto run = [&](float clean_frac) {
+      Space a; a.Init(SR, pl2, dl2, dr2);
+      const int B = 64; float l[B], r[B], cl[B], cr[B]; std::vector<float> out;
+      for (int b = 0; b < 40; b++) {
+        a.SetParams(-1, 0.5f, 0.6f);
+        for (int i = 0; i < B; i++) { l[i] = r[i] = (b == 20 && i == 0) ? 1.0f : 0.0f; cl[i] = cr[i] = clean_frac * l[i]; }
+        a.Process(l, r, B, cl, cr); out.insert(out.end(), l, l + B);
+      }
+      return out[20 * 64]; };
+    const float all = run(1.0f), none = run(0.0f), half = run(0.5f);
+    printf("    dry at the impulse: clean 100%% %.3g, 0%% %.3g, 50%% %.3g\n", all, none, half);
+    Check(fabs(all) < 1e-6 && none > 0.3f && fabs(half - 0.5f * none) < 1e-4, "kill dry: removes only the clean part");
+  }
   { // pre-delay: reverb starts later at 100 ms than at 0
     Space a; a.Init(SR, pl2, dl2, dr2); a.UsePreDelayMemory(pre4); a.SetPreDelay(0.0f);
     Space b; b.Init(SR, pl3, dl3, dr3); b.UsePreDelayMemory(pre5); b.SetPreDelay(0.1f);
@@ -205,20 +223,20 @@ __attribute__((destructor(200))) static void SettingsChecks()
     auto ya = Impulse(a, -1, 0.8f, 0.6f, 0.1f, 1.0f), yb = Impulse(b, -1, 0.8f, 0.6f, 0.1f, 1.0f);
     const double ra = HfEnergy(ya, 0.2f, 1.0f) / Energy(ya, 0.2f, 1.0f), rb = HfEnergy(yb, 0.2f, 1.0f) / Energy(yb, 0.2f, 1.0f);
     printf("    reverb brightness: dark %.3g, bright %.3g\n", ra, rb);
-    Check(rb > 1.5 * ra, "reverb tone: bright tail has more top than dark");
+    Check(rb > 20.0 * ra, "reverb tone: bright tail has far more top than dark");
   }
-  { // noise: silence in, measure the noise out
+  { // hiss: silence in; one level for tape and vinyl hiss, crackle untouched
     static float m1[2*Age::kWowFloats];
-    auto noise = [&](int side, float tape, float vinyl) {
-      Age ag; ag.Init(SR, m1); ag.SetNoise(tape, vinyl);
+    auto noise = [&](int side, float hiss) {
+      Age ag; ag.Init(SR, m1); ag.SetHiss(hiss);
       const int B = 64; float l[B], r[B]; double e = 0;
       for (int b = 0; b < (int)(2.0f * SR / B); b++) { ag.SetParams(side, 1.0f, 1.0f); for (int i = 0; i < B; i++) l[i] = r[i] = 0; ag.Process(l, r, B); if (b > SR / B) for (int i = 0; i < B; i++) e += l[i]*l[i]; }
       return e; };
-    const double t0 = noise(-1, 0, 1), t1 = noise(-1, 1, 1), t2 = noise(-1, 2, 1);
-    const double v0 = noise(+1, 1, 0), v1 = noise(+1, 1, 1), v2 = noise(+1, 1, 2);
-    printf("    tape noise 0/1/2: %.3g %.3g %.3g; vinyl 0/1/2: %.3g %.3g %.3g\n", t0, t1, t2, v0, v1, v2);
-    Check(t0 < 1e-12 && t2 > 3.5 * t1, "tape noise: off is silent, 2x is ~4x the energy");
-    Check(v0 < 1e-12 && v2 > 3.5 * v1, "vinyl noise: off is silent, 2x is ~4x the energy");
+    const double t0 = noise(-1, 0), t1 = noise(-1, 1), t2 = noise(-1, 2);
+    const double v0 = noise(+1, 0), v1 = noise(+1, 1), v2 = noise(+1, 2);
+    printf("    hiss 0/1/2: tape %.3g %.3g %.3g; vinyl %.3g %.3g %.3g\n", t0, t1, t2, v0, v1, v2);
+    Check(t0 < 1e-12 && t2 > 3.5 * t1, "hiss: tape off is silent, 2x is ~4x the energy");
+    Check(v0 > 1e-4 * v1 && v0 < v1 && v1 < v2, "hiss: vinyl crackle stays at 0, hiss adds on top");
   }
   { // clock: forced 2 and 4 ppqn read the right tempo; auto still detects 1 and 24
     auto tempo = [](int forced, float pulse_s, int pulses) {
@@ -233,5 +251,104 @@ __attribute__((destructor(200))) static void SettingsChecks()
     Check(fabs(pa1.first - 0.5f) < 0.002f && fabs(pa24.first - 0.5f) < 0.002f, "clock auto: still detects 1 and 24 ppqn");
   }
   printf(g_fail ? "settings FAILED (%d)\n" : "settings OK\n", g_fail);
+  if (g_fail) { fflush(stdout); _exit(1); }
+}
+
+// Shimmer: Space with the block-delayed Shifter loop, as athanor.cpp runs it.
+static float pl6[Plate::kMemFloats], dl6[Space::kDelayFloats], dr6[Space::kDelayFloats], shm6[Shifter::kMemFloats];
+static float room6[Room::kMemFloats];
+static std::vector<float> ShimmerRun(int type, float mod, float f0, float secs)
+{
+  Space sp; sp.Init(SR, pl6, dl6, dr6); sp.UseRoomMemory(room6); sp.SetReverbType(type); sp.SetKillDry(true);
+  Shifter sh; sh.Init(SR, shm6);
+  const int B = 64; float l[B], r[B]; std::vector<float> o;
+  for (int b = 0; b < (int)(secs * SR / B); b++) {
+    sp.SetParams(-1, 1.0f, mod);
+    for (int i = 0; i < B; i++) { long n = (long)b * B + i; l[i] = r[i] = n < SR ? 0.3f * sinf(2 * (float)M_PI * f0 * n / SR) : 0.0f; }
+    sp.Process(l, r, B);
+    if (sp.ShimmerActive()) { sh.SetRatio(sp.ShimmerRatio()); sh.Process(sp.ShimmerSend(), sp.ShimmerSend(), sp.ShimmerReturn(), sp.ShimmerReturn(), B); }
+    else sh.Feed(sp.ShimmerSend(), sp.ShimmerSend(), B);
+    o.insert(o.end(), l, l + B);
+  }
+  return o;
+}
+static double Tone(const std::vector<float>& x, float t0, float t1, double hz)
+{ double re = 0, im = 0; for (long i = (long)(t0 * SR); i < (long)(t1 * SR); i++) { re += x[i] * cos(2 * M_PI * hz * i / SR); im += x[i] * sin(2 * M_PI * hz * i / SR); } return 2 * sqrt(re * re + im * im) / ((t1 - t0) * SR); }
+__attribute__((destructor(300))) static void ShimmerChecks()
+{
+  printf("shimmer and room\n");
+  const float f0 = 247.0f;
+  auto p0 = ShimmerRun(0, 0.7f, f0, 4), p1 = ShimmerRun(1, 0.7f, f0, 4);
+  const double a1 = Tone(p1,3,4,f0), a2 = Tone(p1,3,4,2*f0), a4 = Tone(p1,3,4,4*f0);
+  const double rp = sqrt(Energy(p0,3,4) / SR), rs = sqrt(Energy(p1,3,4) / SR);
+  printf("    tail 3-4 s: plate f0 %.4f 2f0 %.4f; shimmer f0 %.4f 2f0 %.4f 4f0 %.4f; rms plate %.4f shimmer %.4f\n",
+         Tone(p0,3,4,f0), Tone(p0,3,4,2*f0), a1, a2, a4, rp, rs);
+  Check(a2 > 0.15 * a1 && a2 < 0.8 * a1 && Tone(p0,3,4,2*f0) < 0.01 * Tone(p0,3,4,f0), "shimmer: octave added, under the plate's own tone");
+  Check(a4 < 0.3 * a1 && rs < 1.5 * rp, "shimmer: double octave low, overall level near the plate");
+  for (int t = 1; t <= 1; t++) {
+    auto y = ShimmerRun(t, 1.0f, f0, 40);
+    double pk = 0; for (float v : y) pk = fmax(pk, fabs(v));
+    const double e8 = Energy(y, 8, 9), e38 = Energy(y, 38, 39);
+    printf("    type %d at max decay: peak %.3f, energy 8-9 s %.3g, 38-39 s %.3g\n", t, pk, e8, e38);
+    Check(pk < 1.0 && e38 < 0.5 * e8, "shimmer at max decay: bounded and still decaying");
+  }
+  { // room: about the plate's level, decay follows FEEDBACK, bounded at the top
+    auto pl = ShimmerRun(0, 0.6f, f0, 3), r0 = ShimmerRun(2, 0.0f, f0, 3), r6 = ShimmerRun(2, 0.6f, f0, 3), r1 = ShimmerRun(2, 1.0f, f0, 30);
+    const double lp = Energy(pl, 0.2f, 1.0f), lr = Energy(r6, 0.2f, 1.0f);
+    const double t0 = Energy(r0, 1.3f, 1.8f) / Energy(r0, 0.5f, 1.0f), t6 = Energy(r6, 1.3f, 1.8f) / Energy(r6, 0.5f, 1.0f);
+    double pk = 0; for (float v : r1) pk = fmax(pk, fabs(v));
+    printf("    room: level vs plate %.2f; tail after the note (0.3-0.8 s / during): feedback 0 %.3g, 0.6 %.3g; max decay peak %.3f, 25-26 s %.3g\n",
+           sqrt(lr / lp), t0, t6, pk, Energy(r1, 25, 26));
+    Check(lr > 0.25 * lp && lr < 4 * lp, "room: level close to the plate");
+    Check(t6 > 10 * t0, "room: FEEDBACK lengthens the decay");
+    Check(pk < 1.0 && Energy(r1, 25, 26) < 1e-3 * Energy(r1, 0.5f, 1.0f), "room at max decay: bounded, dies away");
+  }
+  { // plate -> room is sequential: the plate fades out in 100 ms, then the room takes the input
+    auto run = [&](bool sw, float note_end) {
+      Space sp; sp.Init(SR, pl6, dl6, dr6); sp.UseRoomMemory(room6); sp.SetKillDry(true);
+      const int B = 64; float l[B], r[B]; std::vector<float> o;
+      for (int b = 0; b < (int)(1 * SR / B); b++) {
+        sp.SetReverbType(sw && b * B >= SR / 4 ? 2 : 0); sp.SetParams(-1, 1.0f, 0.8f);
+        for (int i = 0; i < B; i++) { long n = (long)b * B + i; l[i] = r[i] = n < note_end * SR ? 0.3f * sinf(2 * (float)M_PI * 247 * n / SR) : 0.0f; }
+        sp.Process(l, r, B); o.insert(o.end(), l, l + B);
+      }
+      return o; };
+    auto a = run(false, 0.2f), c = run(true, 0.2f), d = run(false, 1.0f), e = run(true, 1.0f);
+    printf("    switch at 0.25 s: old tail 0.4-0.6 s stayed %.3g, switched %.3g; playing through: 0.6-1 s plate %.3g, room %.3g\n",
+           Energy(a, 0.4f, 0.6f), Energy(c, 0.4f, 0.6f), Energy(d, 0.6f, 1.0f), Energy(e, 0.6f, 1.0f));
+    Check(Energy(c, 0.4f, 0.6f) < 1e-6 * Energy(a, 0.4f, 0.6f), "type change: the old reverb stops after its fade");
+    Check(Energy(e, 0.6f, 1.0f) > 0.25 * Energy(d, 0.6f, 1.0f), "type change: the new reverb then takes the input");
+    /* Click: the largest sample-to-sample step around the switch, against the plate run's. */
+    double jump = 0, ref = 0;
+    for (long i = (long)(0.24f * SR); i < (long)(0.5f * SR); i++) { jump = fmax(jump, fabs(e[i] - e[i - 1])); ref = fmax(ref, fabs(d[i] - d[i - 1])); }
+    printf("    largest step around the switch %.4f (no switch %.4f)\n", jump, ref);
+    Check(jump < 1.5 * ref, "type change: no click");
+  }
+  printf(g_fail ? "shimmer FAILED (%d)\n" : "shimmer OK\n", g_fail);
+  if (g_fail) { fflush(stdout); _exit(1); }
+}
+
+// Stretch engine: skipping the render (nobody hears it) and resuming.
+__attribute__((destructor(400))) static void StretchSkipChecks()
+{
+  printf("stretch render skip\n");
+  auto run = [&](float skip_secs, float pitch) {
+    StretchEngine st; st.Init(SR); st.SetPitch(pitch);
+    const int B = 64; float l[B], r[B], ol[B], orr[B]; std::vector<float> o;
+    for (int b = 0; b < (int)(3 * SR / B); b++) {
+      for (int i = 0; i < B; i++) { long n = (long)b * B + i; l[i] = r[i] = 0.3f * sinf(2 * (float)M_PI * 220 * n / SR); }
+      st.Process(l, r, ol, orr, B, b * B >= skip_secs * SR);
+      o.insert(o.end(), ol, ol + B);
+    }
+    return o; };
+  for (float p : {1.0f, 0.5f}) {
+    auto a = run(0.0f, p), c = run(2.0f, p);
+    double pk = 0; bool finite = true;
+    for (long i = (long)(2.0f * SR); i < (long)c.size(); i++) { pk = fmax(pk, fabs(c[i])); finite &= std::isfinite(c[i]); }
+    const double ea = Energy(a, 2.3f, 3.0f), ec = Energy(c, 2.3f, 3.0f), quiet = Energy(c, 1.0f, 2.0f);
+    printf("    pitch %.1f: energy 2.3-3 s always %.3g, resumed at 2 s %.3g; while skipped %.3g; peak after resume %.3f\n", p, ea, ec, quiet, pk);
+    Check(finite && pk < 0.6 && ec > 0.5 * ea && ec < 2.0 * ea && quiet == 0.0, "stretch: resumes cleanly after skipped blocks");
+  }
+  printf(g_fail ? "stretch render skip FAILED (%d)\n" : "stretch render skip OK\n", g_fail);
   if (g_fail) { fflush(stdout); _exit(1); }
 }

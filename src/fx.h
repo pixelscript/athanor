@@ -176,8 +176,11 @@ class Plate
     uint32_t MaxPreDelaySamples() const { return pre_len_; }
     /** Mono in, stereo out. */
     void Tick(float in, float& out_l, float& out_r);
+    /** Silence the tank (its memory and filter states). */
+    void Clear();
 
   private:
+    float* mem_ = nullptr;
     float sr_ = 48000.0f, scale_ = 1.0f;
     float decay_ = 0.6f, damp_ = 0.3f, bw_ = 0.9995f;
     float bw_z_ = 0.0f, damp_z1_ = 0.0f, damp_z2_ = 0.0f;
@@ -194,6 +197,37 @@ class Plate
     float     len_ap1_[2];
     uint32_t  tap_[14];
     float     fb_l_ = 0.0f, fb_r_ = 0.0f;
+};
+
+/**
+ * Room: early reflections into an 8-line feedback delay network
+ * (Householder mix), damped per line. Shorter and denser than the plate.
+ * Each line is a ring exactly its delay long, so a tick is one read and one
+ * write per line; ~72 KB in all, small enough for internal RAM.
+ */
+class Room
+{
+  public:
+    static constexpr uint32_t kErSize = 2048;   // power of two (43 ms)
+    static constexpr uint32_t kMemFloats = 18432;
+
+    void Init(float sr, float* mem);
+    void Clear();
+    /** RT60 in seconds. */
+    void SetDecay(float rt60);
+    void SetDampingHz(float hz) { damp_a_ = 1.0f - std::exp(-2.0f * kPi * hz / sr_); }
+    /** Mono in, stereo out. */
+    void Tick(float in, float& out_l, float& out_r);
+
+  private:
+    struct Ring { float* buf = nullptr; uint32_t len = 1, p = 0; };
+    float*   mem_ = nullptr;
+    float    sr_ = 48000.0f, rt_ = -1.0f;
+    float*   er_ = nullptr;
+    uint32_t erw_ = 0;
+    Ring     line_[8], diff_[2];
+    uint32_t tap_l_[6] = {}, tap_r_[6] = {};
+    float    g_[8] = {}, damp_[8] = {}, damp_a_ = 0.5f;
 };
 
 /**
@@ -231,12 +265,31 @@ class Space
     void UsePreDelayMemory(float* mem) { pre_x_.Init(mem, kPreDelayFloats); has_pre_x_ = true; }
     static constexpr uint32_t kPreDelayFloats = 4608;   // 96 ms @ 48 kHz
     /** Reverb tone, 0..1: dark to bright. 0.5 (default) is the original voicing. */
-    void SetReverbTone(float k) { tone_off_ = (0.5f - (k < 0.0f ? 0.0f : (k > 1.0f ? 1.0f : k))) * 0.6f; }
+    void SetReverbTone(float k);
     /** Tempo changes glide like tape. With `crossfade` the delay switches to
      *  the new time through a short crossfade instead (no pitch swoop): for
      *  changing subdivision. */
     void SetDelaySeconds(float s, bool crossfade = false);
-    void Process(float* l, float* r, std::size_t n);
+    /** Reverb type: 0 plate, 1 shimmer (plate + octave up), 2 room (needs
+     *  UseRoomMemory()). Shimmer needs the caller to pitch ShimmerSend() into
+     *  ShimmerReturn() between blocks (see athanor.cpp). On a change between
+     *  plate and room the old tail fades out over 100 ms first. */
+    void SetReverbType(int t) { rev_type_ = t < 0 ? 0 : (t > 2 ? 2 : t); if (rev_type_ == 2 && !has_room_) rev_type_ = 0; }
+    /** Shimmer and room memory are caller-provided; the room's must be
+     *  Room::kMemFloats (fast internal RAM recommended). */
+    void UseRoomMemory(float* mem) { room_.Init(sr_, mem); has_room_ = true; }
+    float ShimmerRatio() const { return 2.0f; }
+    /** Shimmer is on or still fading out: the caller should run its shifter. */
+    bool  ShimmerActive() const { return rev_type_ == 1 || shim_g_.v > 1.0e-5f; }
+    static constexpr std::size_t kMaxBlock = 256;
+    /** The reverb tail (mono) from the last Process(). */
+    const float* ShimmerSend() const { return shim_send_; }
+    /** Fill with the pitched tail for the next Process() (one block later). */
+    float* ShimmerReturn() { return shim_ret_; }
+    /** `clean_l/r` (optional): the part of the input that is the untouched
+     *  source. It's taken out of the dry path only (the sends still get it). */
+    void Process(float* l, float* r, std::size_t n,
+                 const float* clean_l = nullptr, const float* clean_r = nullptr);
     /** Peak of the wet (reverb + echo) output over the last Process(). */
     float WetPeak() const { return wet_peak_; }
 
@@ -269,6 +322,26 @@ class Space
     DelayLine pre_x_;
     bool      has_pre_x_ = false;
     uint32_t  pre_x_tap_ = 0;   // extra pre-delay past the plate's own, 0 = none
+    int       rev_type_ = 0;
+    Room      room_;
+    bool      has_room_ = false;
+    /* Type changes are sequential, so two reverbs never run at once: the old
+     * one fades out (no new input), then the new one is cleared and starts. */
+    int       cur_rev_ = 0;           // running: 0 plate, 1 room
+    uint32_t  dly_quiet_ = 0;       // blocks the delay has been silent
+    float     sw_gain_ = 1.0f, sw_in_ = 1.0f, sw_step_ = 0.0f, sw_up_ = 0.0f;
+    /* Tone beyond noon (noon: none of this runs). Delay: on the loop write.
+     * Reverb: on the wet output, plus a low cut into it when bright. */
+    bool      dtone_ = false, rtone_ = false;
+    float     rtone_k_ = -1.0f, dtone_k_ = 0.5f;   // forces the first SetReverbTone()
+    float     dlp_a_ = 1.0f, dhp_a_ = 0.0f, dlp_z_[2][2] = {}, dhp_z_[2] = {};
+    float     rlp_a_ = 1.0f, rshelf_ = 0.0f, rshelf_a_ = 0.0f, rhp_a_ = 0.0f;
+    float     rlp_z_[2][2] = {}, rshelf_z_[2] = {}, rhp_z_ = 0.0f;
+    Smooth    shim_g_;
+    OnePoleLp shim_lp_, shim_hp_;
+    float     shim_env_ = 0.0f, shim_amt_ = 0.0f;
+    float     shim_send_[kMaxBlock] = {};
+    float     shim_ret_[kMaxBlock] = {};
     int    last_side_ = -1;
 };
 

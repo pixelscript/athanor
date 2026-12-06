@@ -86,7 +86,7 @@ HOST_CXX ?= g++
 .PHONY: test
 test:
 	$(HOST_CXX) -O2 -std=c++17 -Itests/stub -Isrc -Idsp tests/host_test.cpp \
-	    src/fx.cpp src/drive.cpp src/age.cpp src/modfx.cpp src/stretch_engine.cpp \
+	    src/fx.cpp src/drive.cpp src/age.cpp src/modfx.cpp src/stretch_engine.cpp src/shifter.cpp \
 	    -o build/host_test
 	./build/host_test
 	$(HOST_CXX) -O2 -std=c++17 -Isrc tests/shift_probe.cpp src/shifter.cpp -o build/shift_probe
