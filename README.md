@@ -79,7 +79,7 @@ row**, each with its own depth, set like an attenuverter:
   bipolar LFO can sweep from one effect, through the bypass deadband, into the other. Both rings
   follow the modulated position, with a dim pip at the physical knob.
 - **Unpatched jacks** contribute nothing, and depths default to off.
-- The same depths are on page 2 of the Settings menu and in the web programmer.
+- The same depths are on page 4 of the Settings menu and in the web programmer.
 
 ## Row 1, variant 1: Speed (Capicola's pitch control)
 
@@ -111,6 +111,9 @@ artefacts knob.
 |---|---|---|
 | AMOUNT | Saturation, head bump, high-frequency loss, a touch of wow and hiss | Narrower bandwidth (bass and treble roll-off), mono-ing, warmth, off-centre warp, a light crackle floor and hiss |
 | MIX | **More wow and flutter**: slow, irregular wow plus capstan flutter, with level wobble and the odd dropout near the top. Pitch swing goes from nothing, to about ±65 cents halfway, to over a semitone at full. | **More hiss, crackle and clicks** |
+
+**Tape noise** and **Vinyl noise** in Settings (page 3) set how loud the hiss (tape) and the crackle,
+clicks and hiss (vinyl) are: off up to double, noon as designed.
 
 The Speed engine keeps recording in the background, so switching back to it is instant.
 
@@ -174,7 +177,7 @@ not the volume.
 | Knob | Effect |
 |---|---|
 | SPACE CCW | **Reverb** (Dattorro plate). Turning further sends more signal in and ducks the dry. |
-| SPACE CW | **Delay into reverb**: stereo delay with 25% cross-feed, whose echoes also feed the plate. How much reaches the plate is set by **Delay > reverb** in Settings (page 1, P6): fully down gives a clean delay. |
+| SPACE CW | **Delay into reverb**: stereo delay with 25% cross-feed, whose echoes also feed the plate. Settings page 2 shapes it: **Delay > reverb** (fully down is a clean delay), the repeats' **tone**, **stereo** (independent, cross-feed or ping-pong) and the **free** time with no clock. |
 | FEEDBACK | In reverb mode it sets the reverb decay (small room up to near-freeze). In delay mode it sets the echo feedback (up to very long), and the reverb decay follows it more gently. |
 
 Snapping SPACE back to neutral **closes the sends but leaves the returns open**, so the tails ring out
@@ -202,7 +205,8 @@ once the tail has been below -80 dB for a second.
 
 Patch a clock into **J3** (rising edge above about 1.5 V). Athanor works out by itself whether it is
 **one pulse per beat or 24 PPQN**: pulses closer together than about 150 ms are treated as 24 PPQN.
-Other rates aren't detected; a 16th-note clock, for example, reads as a beat four times too fast.
+For other rates set **Clock in** (Settings page 2) to 1, 2, 4 or 24 pulses per beat; a 16th-note
+clock is 4.
 
 The tempo is **locked**, so the delay sits still:
 
@@ -210,8 +214,8 @@ The tempo is **locked**, so the delay sits still:
   locked tempo it only drifts slowly toward their long-term average.
 - Two beats in a row outside that band are a real tempo change: it re-locks, and the delay glides to
   the new time like tape.
-- When the clock stops for 2.5 beats (at least a second), the delay falls back to **375 ms**, or to
-  MIDI clock if that is running. Beats longer than 2.5 s are halved until they fit.
+- When the clock stops for 2.5 beats (at least a second), the delay falls back to its **free time**
+  (Settings page 2, 375 ms unless you change it), or to MIDI clock if that is running. Beats longer than 2.5 s are halved until they fit.
 
 P6's ring blinks white at 12 o'clock on every beat. The modulation variants use the same clock for
 their rates. MIDI clock gets the same tempo lock.
@@ -292,27 +296,44 @@ nothing; holding both for two seconds opens the Settings menu.)
   ticks with the current one in white, longest on the left.
 - The delay **crossfades** to the new time, so the rhythm switches without a pitch swoop. Tempo
   changes still glide like tape.
-- The beat comes from J3, MIDI clock, or the 375 ms fallback. The chorus, tremolo, phaser and
+- The beat comes from J3, MIDI clock, or the free time (375 ms unless set). The chorus, tremolo, phaser and
   flanger rates are not affected.
 
 ## Settings and presets
 
-**Hold B2 + B3 for two seconds** to open the Settings menu. **B1** steps through its two pages; **B2**
+**Hold B2 + B3 for two seconds** to open the Settings menu. **B1** steps through its four pages; **B2**
 or **B3** leaves.
 
 | Page | P1 | P2 | P3 | P4 | P5 | P6 |
 |---|---|---|---|---|---|---|
-| 1 Setup | LED brightness | Tuner mode | Preset slot | Preset save / load | | Delay > reverb |
-| 2 CV depth | J4 > Time | J4 > Mix | J5 > Drive | J5 > Tone | J6 > Space | J6 > Feedback |
+| 1 Setup | LED brightness | Tuner mode | Preset slot | Preset save / load | Mono input | Kill dry |
+| 2 Delay | Delay > reverb | Delay tone | Delay stereo | Free time | Clock in | |
+| 3 More | Tape noise | Vinyl noise | Reverb pre-delay | Reverb tone | Record | Bypass tails |
+| 4 CV depth | J4 > Time | J4 > Mix | J5 > Drive | J5 > Tone | J6 > Space | J6 > Feedback |
+
+Defaults leave Athanor sounding exactly as before:
+
+| Setting | Range | Default |
+|---|---|---|
+| Mono input | Off / On: J1 feeds both channels | Off |
+| Kill dry | Off / On: with row 3 on reverb / delay, only the effect comes out (send / return) | Off |
+| Delay > reverb | clean delay ... delay into reverb | fully up |
+| Delay tone | dark ... bright repeats (each repeat is filtered, so dark ones get murkier) | noon |
+| Delay stereo | Independent / Cross-feed / Ping-pong | Cross-feed |
+| Free time | delay time with no clock, 50 ms ... 2.5 s | 375 ms (noon) |
+| Clock in | J3 pulses per beat: Auto (1 or 24) / 1 / 2 / 4 / 24 | Auto |
+| Tape noise, Vinyl noise | off ... double | noon |
+| Reverb pre-delay | 0 ... 100 ms | 12 ms |
+| Reverb tone | dark ... bright | noon |
+| Record | Post FX (what you hear) / Pre FX (the input, for re-amping) | Post FX |
+| Bypass tails | Ring out / Cut (bypass all crossfades straight to the dry input) | Ring out |
 
 - While the menu is open the effects carry on exactly as they were. Afterwards, any knob you turned
   in the menu keeps its effect where it was until you turn the knob back to that position (a dim pip
   shows where the knob is), the same pickup as after setting a CV depth.
-- **Delay > reverb** (default fully up) sets how much of row 3's delay also goes into the reverb.
-  Turn it down for a clean delay, where FEEDBACK only sets the echoes.
-- **What a preset holds:** the three variants, the delay subdivision, the tuner mode, the delay into
-  reverb amount, the six CV depths and the brightness. The knob positions are **not** saved: a knob always means what it
-  points at, so throwing one to the top always turns its row off.
+- **What a preset holds:** the three variants, the delay subdivision and everything in the Settings
+  menu. The knob positions are **not** saved: a knob always means what it points at, so throwing one
+  to the top always turns its row off.
 - **Power-on state:** Athanor keeps its current state in **preset slot 2**, writing it 1.5 s after the
   last change (after the take, if you are recording), and loads it at power-on. Slot 1 is where the
   Blas firmware keeps its state, so the two don't disturb each other. If slot 2 holds another
@@ -335,7 +356,8 @@ back. It acts the moment the second button goes down, and neither button changes
 - While bypassed, the three buttons go dim white and each amount ring shows neutral, with a dim pip
   where the knob really is.
 - It behaves exactly like throwing all three amount knobs into the deadband: reverb and delay tails
-  ring out, and the tape reel spins back to normal speed. Your knob positions, CV and MIDI are all
+  ring out, and the tape reel spins back to normal speed. Set **Bypass tails** to Cut (Settings page
+  3) to go straight to the dry input instead. Your knob positions, CV and MIDI are all
   still there when you come back.
 
 ## USB MIDI
@@ -375,8 +397,8 @@ doesn't lurch.
 Hold **B1 and B3 together for half a second** to start recording; do it again to stop. Neither
 button changes its variant when you do this.
 
-- Records the **final stereo output** (after the limiter) as **24-bit / 48 kHz WAV**, at the card's
-  root: `REC0001.WAV`, `REC0002.WAV`, and so on. The card must be **FAT32**.
+- Records the **final stereo output** (after the limiter) as **24-bit / 48 kHz WAV**, or the input
+  if **Record** is set to Pre FX (Settings page 3), at the card's root: `REC0001.WAV`, `REC0002.WAV`, and so on. The card must be **FAT32**.
 - The WAV header is rewritten every 4 seconds, so if the power goes mid-take you keep everything up to
   the last few seconds.
 - Download takes over USB from the web programmer's file view (the card can stay in the module), or

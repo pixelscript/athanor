@@ -9,6 +9,7 @@
 #include "age.h"
 #include "modfx.h"
 #include "stretch_engine.h"
+#include "clock_in.h"
 using namespace athanor;
 static float plate[Plate::kMemFloats], dl[Space::kDelayFloats], dr[Space::kDelayFloats];
 static const float SR=48000;
@@ -126,5 +127,111 @@ __attribute__((destructor)) static void DelayReverbChecks()
     Check(same, "reverb side is unchanged by the setting");
   }
   printf(g_fail ? "delay into reverb FAILED (%d)\n" : "delay into reverb OK\n", g_fail);
-  if (g_fail) _exit(1);
+  if (g_fail) { fflush(stdout); _exit(1); }
+}
+
+// ── Settings pages (delay tone/stereo, kill dry, pre-delay, reverb tone, noise, clock) ──
+static float pre4[Space::kPreDelayFloats], pre5[Space::kPreDelayFloats];
+static double HfEnergy(const std::vector<float>& x, float t0, float t1)
+{ double e = 0; for (long i = (long)(t0 * SR) + 1; i < (long)(t1 * SR) && i < (long)x.size(); i++) { double d = x[i] - x[i-1]; e += d * d; } return e; }
+// Impulse into one side only; returns left and right.
+static void ImpulseLR(Space& sp, int side, float amount, float fb, float delay_s, float secs, bool left_only,
+                      std::vector<float>& L, std::vector<float>& R)
+{
+  const int B = 64; float l[B], r[B];
+  sp.SetDelaySeconds(delay_s);
+  for (int b = 0; b < (int)(0.5f * SR / B); b++) { sp.SetParams(side, amount, fb); for (int i = 0; i < B; i++) l[i] = r[i] = 0; sp.Process(l, r, B); }
+  L.clear(); R.clear();
+  for (int b = 0; b < (int)(secs * SR / B); b++) {
+    sp.SetParams(side, amount, fb);
+    for (int i = 0; i < B; i++) { l[i] = (b == 0 && i == 0) ? 1.0f : 0.0f; r[i] = left_only ? 0.0f : l[i]; }
+    sp.Process(l, r, B);
+    L.insert(L.end(), l, l + B); R.insert(R.end(), r, r + B);
+  }
+}
+// Onset: first sample after t0 whose magnitude exceeds 1% of the window's peak.
+static float Onset(const std::vector<float>& x, float t0, float t1)
+{ double pk = 0; for (long i = (long)(t0*SR); i < (long)(t1*SR); i++) pk = fmax(pk, fabs(x[i]));
+  for (long i = (long)(t0*SR); i < (long)(t1*SR); i++) if (fabs(x[i]) > 0.01 * pk) return i / SR; return -1; }
+
+__attribute__((destructor(200))) static void SettingsChecks()
+{
+  printf("settings pages\n");
+  std::vector<float> L, R, L2, R2;
+  { // attaching pre-delay memory at the default (12 ms) changes nothing
+    Space a; a.Init(SR, pl2, dl2, dr2); Space b; b.Init(SR, pl3, dl3, dr3); b.UsePreDelayMemory(pre4); b.SetPreDelay(0.012f);
+    auto ya = Impulse(a, -1, 0.8f, 0.6f, 0.1f, 1.0f), yb = Impulse(b, -1, 0.8f, 0.6f, 0.1f, 1.0f);
+    bool same = true; for (size_t i = 0; i < ya.size(); i++) same = same && ya[i] == yb[i];
+    Check(same, "pre-delay 12 ms (default) with extra memory: unchanged");
+  }
+  { // delay tone: dark repeats have less top than bright ones
+    Space a; a.Init(SR, pl2, dl2, dr2); a.SetDelayReverb(0); a.SetDelayTone(0.0f);
+    Space b; b.Init(SR, pl3, dl3, dr3); b.SetDelayReverb(0); b.SetDelayTone(1.0f);
+    // the tone filter is in the feedback path: the second echo is the first filtered one
+    auto ya = Impulse(a, +1, 0.8f, 0.6f, 0.1f, 0.3f), yb = Impulse(b, +1, 0.8f, 0.6f, 0.1f, 0.3f);
+    const double ra = HfEnergy(ya, 0.19f, 0.23f) / Energy(ya, 0.19f, 0.23f), rb = HfEnergy(yb, 0.19f, 0.23f) / Energy(yb, 0.19f, 0.23f);
+    printf("    2nd echo brightness (HF/energy): dark %.3g, bright %.3g\n", ra, rb);
+    Check(rb > 3.0 * ra, "delay tone: bright repeats have clearly more top than dark");
+  }
+  { // stereo modes, impulse in the left only, clean delay, feedback for a second repeat
+    Space a; a.Init(SR, pl2, dl2, dr2); a.SetDelayReverb(0); a.SetDelayStereo(0);
+    ImpulseLR(a, +1, 0.8f, 0.6f, 0.1f, 0.35f, true, L, R);
+    Check(Energy(R, 0.09f, 0.33f) < 1e-6 * Energy(L, 0.09f, 0.33f), "independent: left echoes stay left");
+    Space b; b.Init(SR, pl3, dl3, dr3); b.SetDelayReverb(0); b.SetDelayStereo(2);
+    ImpulseLR(b, +1, 0.8f, 0.6f, 0.1f, 0.35f, true, L2, R2);
+    const double l1 = Energy(L2, 0.09f, 0.13f), r1 = Energy(R2, 0.09f, 0.13f), l2 = Energy(L2, 0.19f, 0.23f), r2 = Energy(R2, 0.19f, 0.23f);
+    printf("    ping-pong: echo 1 L %.3g R %.3g, echo 2 L %.3g R %.3g\n", l1, r1, l2, r2);
+    Check(l1 > 100 * r1 && r2 > 100 * l2, "ping-pong: echoes alternate left, right");
+  }
+  { // kill dry: no dry at the impulse, wet still there
+    Space a; a.Init(SR, pl2, dl2, dr2); a.SetKillDry(true);
+    auto ya = Impulse(a, -1, 0.5f, 0.6f, 0.1f, 0.5f);
+    printf("    kill dry: first sample %.3g, reverb energy %.3g\n", ya[0], Energy(ya, 0.03f, 0.5f));
+    Check(fabs(ya[0]) < 1e-6 && Energy(ya, 0.03f, 0.5f) > 1e-3, "kill dry: no dry signal, reverb remains");
+  }
+  { // pre-delay: reverb starts later at 100 ms than at 0
+    Space a; a.Init(SR, pl2, dl2, dr2); a.UsePreDelayMemory(pre4); a.SetPreDelay(0.0f);
+    Space b; b.Init(SR, pl3, dl3, dr3); b.UsePreDelayMemory(pre5); b.SetPreDelay(0.1f);
+    auto ya = Impulse(a, -1, 0.8f, 0.6f, 0.1f, 0.5f), yb = Impulse(b, -1, 0.8f, 0.6f, 0.1f, 0.5f);
+    // remove the dry impulse at t=0 before finding the onset
+    ya[0] = yb[0] = 0;
+    const float oa = Onset(ya, 0.0f, 0.5f), ob = Onset(yb, 0.0f, 0.5f);
+    printf("    reverb onset: pre-delay 0 ms -> %.1f ms, 100 ms -> %.1f ms\n", oa * 1000, ob * 1000);
+    Check(ob - oa > 0.09f && ob - oa < 0.11f, "pre-delay: 100 ms starts the reverb ~100 ms later");
+  }
+  { // reverb tone: bright has more top than dark
+    Space a; a.Init(SR, pl2, dl2, dr2); a.SetReverbTone(0.0f);
+    Space b; b.Init(SR, pl3, dl3, dr3); b.SetReverbTone(1.0f);
+    auto ya = Impulse(a, -1, 0.8f, 0.6f, 0.1f, 1.0f), yb = Impulse(b, -1, 0.8f, 0.6f, 0.1f, 1.0f);
+    const double ra = HfEnergy(ya, 0.2f, 1.0f) / Energy(ya, 0.2f, 1.0f), rb = HfEnergy(yb, 0.2f, 1.0f) / Energy(yb, 0.2f, 1.0f);
+    printf("    reverb brightness: dark %.3g, bright %.3g\n", ra, rb);
+    Check(rb > 1.5 * ra, "reverb tone: bright tail has more top than dark");
+  }
+  { // noise: silence in, measure the noise out
+    static float m1[2*Age::kWowFloats];
+    auto noise = [&](int side, float tape, float vinyl) {
+      Age ag; ag.Init(SR, m1); ag.SetNoise(tape, vinyl);
+      const int B = 64; float l[B], r[B]; double e = 0;
+      for (int b = 0; b < (int)(2.0f * SR / B); b++) { ag.SetParams(side, 1.0f, 1.0f); for (int i = 0; i < B; i++) l[i] = r[i] = 0; ag.Process(l, r, B); if (b > SR / B) for (int i = 0; i < B; i++) e += l[i]*l[i]; }
+      return e; };
+    const double t0 = noise(-1, 0, 1), t1 = noise(-1, 1, 1), t2 = noise(-1, 2, 1);
+    const double v0 = noise(+1, 1, 0), v1 = noise(+1, 1, 1), v2 = noise(+1, 1, 2);
+    printf("    tape noise 0/1/2: %.3g %.3g %.3g; vinyl 0/1/2: %.3g %.3g %.3g\n", t0, t1, t2, v0, v1, v2);
+    Check(t0 < 1e-12 && t2 > 3.5 * t1, "tape noise: off is silent, 2x is ~4x the energy");
+    Check(v0 < 1e-12 && v2 > 3.5 * v1, "vinyl noise: off is silent, 2x is ~4x the energy");
+  }
+  { // clock: forced 2 and 4 ppqn read the right tempo; auto still detects 1 and 24
+    auto tempo = [](int forced, float pulse_s, int pulses) {
+      PulseClock c; c.SetPpqn(forced); uint32_t t = 1000000; int beats = 0;
+      for (int i = 0; i < pulses; i++) { if (c.Edge(t)) beats++; t += (uint32_t)(pulse_s * 1e6f); }
+      return std::make_pair(c.RawPeriod(), beats); };
+    auto p2 = tempo(2, 0.25f, 20), p4 = tempo(4, 0.125f, 40), pa1 = tempo(0, 0.5f, 10), pa24 = tempo(0, 0.5f / 24, 100);
+    printf("    beat: 2ppqn %.3f s (%d beats), 4ppqn %.3f s (%d), auto 1ppqn %.3f s, auto 24ppqn %.3f s\n",
+           p2.first, p2.second, p4.first, p4.second, pa1.first, pa24.first);
+    Check(fabs(p2.first - 0.5f) < 0.002f && p2.second == 10, "clock 2 ppqn: 0.5 s beat, every 2nd pulse");
+    Check(fabs(p4.first - 0.5f) < 0.002f && p4.second == 10, "clock 4 ppqn: 0.5 s beat, every 4th pulse");
+    Check(fabs(pa1.first - 0.5f) < 0.002f && fabs(pa24.first - 0.5f) < 0.002f, "clock auto: still detects 1 and 24 ppqn");
+  }
+  printf(g_fail ? "settings FAILED (%d)\n" : "settings OK\n", g_fail);
+  if (g_fail) { fflush(stdout); _exit(1); }
 }

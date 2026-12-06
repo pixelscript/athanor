@@ -40,6 +40,7 @@ void Plate::Init(float sr, float* mem)
     auto S = [this](float n) { return (uint32_t)(n * scale_ + 0.5f); };
 
     pre_len_ = (uint32_t)(0.012f * sr);           // 12 ms pre-delay
+    pre_tap_ = pre_len_;
     InitLine(pre_, a, pre_len_);
 
     const float in_lens[4] = {142.f, 107.f, 379.f, 277.f};
@@ -82,7 +83,7 @@ void Plate::Tick(float in, float& out_l, float& out_r)
 {
     /* Input: pre-delay → bandwidth LP → four diffusers. */
     pre_.Write(in);
-    float x = pre_.Tap(pre_len_);
+    float x = pre_.Tap(pre_tap_);
     bw_z_ += bw_ * (x - bw_z_);
     x = bw_z_;
     x = in_ap_[0].Tick(x, 0.75f);
@@ -237,7 +238,7 @@ void Space::SetParams(int side, float amount, float modifier)
      * open, so when you snap back to the deadband the tails ring out. */
     t_rev_send_   = (side < 0) ? engage * amount : (side > 0) ? engage * amount * dly_rev_ : 0.0f;
     t_dly_send_   = (side > 0)  ? engage * amount : 0.0f;
-    t_dry_        = (side != 0) ? 1.0f - 0.65f * amount * amount : 1.0f;
+    t_dry_        = kill_dry_ ? 0.0f : (side != 0) ? 1.0f - 0.65f * amount * amount : 1.0f;
 
     /* The modifier keeps following the last side used, even from the
      * deadband, so you can shape the tail while it decays. */
@@ -248,16 +249,37 @@ void Space::SetParams(int side, float amount, float modifier)
         rev_decay_     = 0.30f + 0.67f * modifier;   // short room → near-freeze
         t_dly_fb_      = 0.0f;
         t_dly_to_rev_  = 0.0f;
-        plate_.SetDamping(0.25f);
+        plate_.SetDamping(0.25f + tone_off_);
     }
     else
     {
         rev_decay_     = 0.40f + 0.45f * modifier;
         t_dly_fb_      = 0.98f * modifier;           // very long, but never runs away
         t_dly_to_rev_  = dly_rev_;                   // 0: clean delay
-        plate_.SetDamping(0.40f);
+        plate_.SetDamping(0.40f + tone_off_);
     }
     plate_.SetDecay(rev_decay_);
+}
+
+void Space::SetDelayTone(float k)
+{
+    k = Clamp(k, 0.0f, 1.0f);
+    float hz = 5500.0f * std::exp2((k - 0.5f) * 4.0f);   // ~1.4 kHz .. top of the band
+    if (hz > 0.45f * sr_) hz = 0.45f * sr_;
+    if (hz == dly_hz_) return;
+    dly_hz_ = hz;
+    for (int i = 0; i < 2; i++) dl_lp_[i].SetHz(hz, sr_);
+}
+
+void Space::SetPreDelay(float sec)
+{
+    const float max_sec = has_pre_x_ ? 0.1f : 0.012f;
+    if (sec < 0.0f) sec = 0.0f;
+    if (sec > max_sec) sec = max_sec;
+    const uint32_t s    = (uint32_t)std::lround(sec * sr_);
+    const uint32_t own  = plate_.MaxPreDelaySamples();
+    plate_.SetPreDelaySamples(s < own ? s : own);
+    pre_x_tap_ = (has_pre_x_ && s > own) ? s - own : 0u;
 }
 
 void Space::Process(float* l, float* r, std::size_t n)
@@ -292,14 +314,37 @@ void Space::Process(float* l, float* r, std::size_t n)
                 }
             }
         }
-        const float fl = dl_dc_[0].Tick(dl_lp_[0].Tick(0.75f * yl + 0.25f * yr));
-        const float fr = dl_dc_[1].Tick(dl_lp_[1].Tick(0.75f * yr + 0.25f * yl));
-        dl_[0].Write(LoopClip(l[i] * ds + fl * fb));
-        dl_[1].Write(LoopClip(r[i] * ds + fr * fb));
+        /* The loop: 25% cross-feed for width (default), none (independent
+         * channels), or a full swap with the input sent left (ping-pong). */
+        float fl, fr, inl = l[i] * ds, inr = r[i] * ds;
+        if (stereo_ == 1)
+        {
+            fl = dl_dc_[0].Tick(dl_lp_[0].Tick(0.75f * yl + 0.25f * yr));
+            fr = dl_dc_[1].Tick(dl_lp_[1].Tick(0.75f * yr + 0.25f * yl));
+        }
+        else if (stereo_ == 0)
+        {
+            fl = dl_dc_[0].Tick(dl_lp_[0].Tick(yl));
+            fr = dl_dc_[1].Tick(dl_lp_[1].Tick(yr));
+        }
+        else
+        {
+            fl = dl_dc_[0].Tick(dl_lp_[0].Tick(yr));
+            fr = dl_dc_[1].Tick(dl_lp_[1].Tick(yl));
+            inl = (l[i] + r[i]) * ds;
+            inr = 0.0f;
+        }
+        dl_[0].Write(LoopClip(inl + fl * fb));
+        dl_[1].Write(LoopClip(inr + fr * fb));
 
         /* Plate: mono-summed send plus the echoes (in delay mode). */
         float rin = 0.5f * (l[i] + r[i]) * rs + 0.25f * (yl + yr) * dtr;
         rin -= rev_hp_.Tick(rin);   // low cut into the plate: no boomy build-up
+        if (has_pre_x_)
+        {
+            pre_x_.Write(rin);                      // always fed: no stale audio on change
+            if (pre_x_tap_) rin = pre_x_.Tap(pre_x_tap_);
+        }
         float rl, rr;
         plate_.Tick(rin, rl, rr);
 

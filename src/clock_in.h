@@ -68,6 +68,14 @@ class PulseClock
         count_ = 0; head_ = 0; phase_ = 0; ppqn_ = 0; raw_ = 0.0f; last_us_ = 0; have_last_ = false;
     }
 
+    /** Pulses per beat: 0 = detect 1 or 24 (default), or force 1, 2, 4 or 24. */
+    void SetPpqn(int forced)
+    {
+        if (forced == forced_) return;
+        forced_ = forced;
+        Reset();
+    }
+
     /** One rising edge. Returns true when this pulse is a beat. */
     bool Edge(uint32_t t_us)
     {
@@ -82,7 +90,8 @@ class PulseClock
                  * than 125 ms (20 BPM). Hysteresis between the two. */
                 const float g = (float)gap * 1.0e-6f;
                 int want = ppqn_;
-                if (g < 0.150f)      want = 24;
+                if (forced_ != 0)    want = forced_;
+                else if (g < 0.150f) want = 24;
                 else if (g > 0.180f) want = 1;
                 else if (want == 0)  want = 1;
                 if (want != ppqn_) { ppqn_ = want; count_ = 0; phase_ = 0; raw_ = 0.0f; }
@@ -100,9 +109,10 @@ class PulseClock
             /* Measure across up to a beat of pulses (24 ppqn) or up to four
              * beats (1 ppqn). If the newest stretch disagrees with the whole
              * window, the tempo has changed: keep only the newest stretch. */
-            const int full  = (ppqn_ == 24) ? 24 : 4;
-            const int quick = (ppqn_ == 24) ? 6 : 1;
-            const int need  = (ppqn_ == 24) ? 6 : 1;
+            /* 2 and 4 ppqn (forced): up to four beats, a beat for the quick check. */
+            const int full  = (ppqn_ == 24) ? 24 : (ppqn_ == 1) ? 4 : 4 * ppqn_;
+            const int quick = (ppqn_ == 24) ? 6 : ppqn_;
+            const int need  = (ppqn_ == 24) ? 6 : ppqn_;
             int span = count_ - 1;
             if (span > full) span = full;
             if (span >= need)
@@ -135,7 +145,7 @@ class PulseClock
 
     /** Raw beat period in seconds (0 until measured). */
     float RawPeriod() const { return raw_; }
-    /** 1 or 24 once known, 0 before the second pulse. */
+    /** Pulses per beat once known (1 or 24 detected, or the forced rate); 0 before the second pulse. */
     int   Ppqn() const { return ppqn_; }
 
   private:
@@ -152,6 +162,7 @@ class PulseClock
 
     uint32_t times_[kRing] = {};
     int      count_ = 0, head_ = 0, phase_ = 0, ppqn_ = 0;
+    int      forced_ = 0;   // 0 = detect
     float    raw_ = 0.0f;
     uint32_t last_us_ = 0;
     bool     have_last_ = false;

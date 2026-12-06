@@ -553,7 +553,27 @@ static VirtualButton bVariant[3] = {
 static VirtualButton bDelayDiv = VirtualButton("delay.div", "Delay subdivision")
     .Selector(kDelayNames).Default(kDefaultDelayDiv).Bind(SetDelayDiv);
 static SelectorHandle tunerModeCtl;            /* Settings, Setup page, P2 */
-static KnobHandle     delayReverbCtl;          /* Settings, Setup page, P6: delay into reverb */
+/* Settings pages: 1 Setup, 2 Delay, 3 More, 4 CV depth. */
+static SelectorHandle monoCtl;                 /* Setup P5: J1 to both channels      */
+static SelectorHandle killDryCtl;              /* Setup P6: reverb / delay wet only  */
+static KnobHandle     delayReverbCtl;          /* Delay P1: delay into reverb        */
+static KnobHandle     delayToneCtl;            /* Delay P2: repeats dark..bright      */
+static SelectorHandle delayStereoCtl;          /* Delay P3: independent / cross / ping-pong */
+static KnobHandle     freeTimeCtl;             /* Delay P4: delay time with no clock  */
+static SelectorHandle clockPpqnCtl;            /* Delay P5: J3 pulses per beat        */
+static KnobHandle     tapeNoiseCtl;            /* More P1 */
+static KnobHandle     vinylNoiseCtl;           /* More P2 */
+static KnobHandle     preDelayCtl;             /* More P3: reverb pre-delay 0..100 ms */
+static KnobHandle     reverbToneCtl;           /* More P4 */
+static SelectorHandle recordPointCtl;          /* More P5: post / pre FX              */
+static SelectorHandle bypassTailsCtl;          /* More P6: ring out / cut             */
+static constexpr uint8_t kCvDepthPage = 3;
+static const char* const kOffOn[2]        = {"Off", "On"};
+static const char* const kStereoNames[3]  = {"Independent", "Cross-feed", "Ping-pong"};
+static const char* const kPpqnNames[5]    = {"Auto (1 / 24)", "1", "2", "4", "24"};
+static constexpr int     kPpqnValues[5]   = {0, 1, 2, 4, 24};
+static const char* const kRecordNames[2]  = {"Post FX", "Pre FX"};
+static const char* const kTailNames[2]    = {"Ring out", "Cut"};
 static uint16_t       tunerModeOffset = 0;
 
 /* CV depths: one Settings control per knob (page 2 of the menu, laid out
@@ -580,21 +600,61 @@ static void DeclareState()
     settings.UsePresets(presets);                /*         P3 slot, P4 save / load */
     tunerModeCtl = settings.Page(0).Pot(kPotTopRight).Selector(kTunerNames)
         .Ident("tuner.mode").Name("Tuner mode");
-    delayReverbCtl = settings.Page(0).Pot(kPotBottomRight).Knob().Default(1.0f)
-        .Color(kWhite).Ident("space.delay_reverb").Name("Delay > reverb")
-        .Help("Row 3 delay: how much of the delay also goes into the reverb. "
-              "Fully down is a clean delay, where FEEDBACK only sets the echoes.");
+    monoCtl = settings.Page(0).Pot(kPotBottomLeft).Selector(kOffOn).Default(0)
+        .Ident("in.mono").Name("Mono input")
+        .Help("On: J1 feeds both channels, for a mono source.");
+    killDryCtl = settings.Page(0).Pot(kPotBottomRight).Selector(kOffOn).Default(0)
+        .Ident("out.kill_dry").Name("Kill dry")
+        .Help("On: with row 3 on reverb / delay, only the effect comes out (for a send / return).");
     settings.Page(0).Name("Setup");
-    settings.Page(1).Name("CV depth");
+
+    delayReverbCtl = settings.Page(1).Pot(kPotTopLeft).Knob().Default(1.0f)
+        .Color(kWhite).Ident("space.delay_reverb").Name("Delay > reverb")
+        .Help("How much of the delay also goes into the reverb. Fully down is a clean delay.");
+    delayToneCtl = settings.Page(1).Pot(kPotTopRight).Knob().Default(0.5f)
+        .Color(kWhite).Ident("space.delay_tone").Name("Delay tone")
+        .Help("The repeats: dark (each one murkier) to bright. Noon is the original.");
+    delayStereoCtl = settings.Page(1).Pot(kPotMiddleLeft).Selector(kStereoNames).Default(1)
+        .Ident("space.delay_stereo").Name("Delay stereo")
+        .Help("Independent channels, a little cross-feed (original), or ping-pong.");
+    freeTimeCtl = settings.Page(1).Pot(kPotMiddleRight).Knob().Default(0.5f)
+        .Color(kWhite).Ident("space.free_time").Name("Free time")
+        .Help("Delay time with no clock: 50 ms to 2.5 s. Noon is 375 ms.");
+    clockPpqnCtl = settings.Page(1).Pot(kPotBottomLeft).Selector(kPpqnNames).Default(0)
+        .Ident("clock.ppqn").Name("Clock in")
+        .Help("J3 pulses per beat. Auto tells 1 from 24.");
+    settings.Page(1).Name("Delay");
+
+    tapeNoiseCtl = settings.Page(2).Pot(kPotTopLeft).Knob().Default(0.5f)
+        .Color(kWhite).Ident("age.tape_noise").Name("Tape noise")
+        .Help("Tape hiss: off to double. Noon is the original.");
+    vinylNoiseCtl = settings.Page(2).Pot(kPotTopRight).Knob().Default(0.5f)
+        .Color(kWhite).Ident("age.vinyl_noise").Name("Vinyl noise")
+        .Help("Vinyl crackle, clicks and hiss: off to double. Noon is the original.");
+    preDelayCtl = settings.Page(2).Pot(kPotMiddleLeft).Knob().Default(0.12f)
+        .Color(kWhite).Ident("space.pre_delay").Name("Reverb pre-delay")
+        .Help("0 to 100 ms before the reverb starts. Default 12 ms.");
+    reverbToneCtl = settings.Page(2).Pot(kPotMiddleRight).Knob().Default(0.5f)
+        .Color(kWhite).Ident("space.reverb_tone").Name("Reverb tone")
+        .Help("Dark to bright. Noon is the original.");
+    recordPointCtl = settings.Page(2).Pot(kPotBottomLeft).Selector(kRecordNames).Default(0)
+        .Ident("rec.point").Name("Record")
+        .Help("Post FX records what you hear; Pre FX records the input, for re-amping later.");
+    bypassTailsCtl = settings.Page(2).Pot(kPotBottomRight).Selector(kTailNames).Default(0)
+        .Ident("bypass.tails").Name("Bypass tails")
+        .Help("Bypass all: let reverb and delay tails ring out, or cut straight to dry.");
+    settings.Page(2).Name("More");
+
+    settings.Page(kCvDepthPage).Name("CV depth");
     for (uint8_t p = 0; p < 6; p++)
-        depthCtl[p] = settings.Page(1).Pot(p).Bipolar()
+        depthCtl[p] = settings.Page(kCvDepthPage).Pot(p).Bipolar()
             .Color(kWhite).AltColor(Rgb{0x00, 0xE0, 0xFF}).CenterColor(kWhite)
             .Ident(kDepthIdent[p]).Name(kDepthName[p]);
     uint16_t at = 0;
     for (uint8_t pg = 0; pg < settings.NumPages(); pg++)
         for (uint8_t p = 0; p < kNumPots; p++)
         {
-            if (pg == 1u && p < 6u) depthOffset[p] = at;
+            if (pg == kCvDepthPage && p < 6u) depthOffset[p] = at;
             if (pg == 0u && p == kPotTopRight) tunerModeOffset = at;
             at = static_cast<uint16_t>(at + Settings::PersistedBytesFor(settings.KindAt(pg, p)));
         }
@@ -648,6 +708,7 @@ static float __attribute__((section(".d2_bss"), aligned(4))) plateMem[athanor::P
 static float DSY_SDRAM_BSS delayL[athanor::Space::kDelayFloats];
 static float DSY_SDRAM_BSS delayR[athanor::Space::kDelayFloats];
 static float DSY_SDRAM_BSS ageMem[2 * athanor::Age::kWowFloats];
+static float DSY_SDRAM_BSS preDelayMem[athanor::Space::kPreDelayFloats];
 static float DSY_SDRAM_BSS chorusMem[2 * athanor::ChorusTrem::kFloats];
 static float DSY_SDRAM_BSS phaserMem[2 * athanor::PhaserFlanger::kFloats];
 static float DSY_SDRAM_BSS shiftMem[athanor::Shifter::kMemFloats];
@@ -724,7 +785,14 @@ static volatile bool healthy = false;   // survived the first 5 s
  * ═════════════════════════════════════════════════════════════════════════ */
 static constexpr float    kClkHiV      = 1.5f;
 static constexpr float    kClkLoV      = 0.6f;
-static constexpr float    kFallbackSec = 0.375f;
+static constexpr float    kFallbackSec = 0.375f;   // Free time at noon
+/** Delay time with no clock (Settings, Delay P4): 50 ms .. 2.5 s, noon exactly 375 ms. */
+static inline float FreeTimeSec(float k)
+{
+    k = Clamp(k, 0.0f, 1.0f);
+    return (k < 0.5f) ? kFallbackSec * std::pow(0.05f / kFallbackSec, (0.5f - k) * 2.0f)
+                      : kFallbackSec * std::pow(2.5f / kFallbackSec, (k - 0.5f) * 2.0f);
+}
 /* J3 has two watchers, merged into one stream of edges (see EdgeMerge):
  *  - the control loop, every millisecond: fast enough for 1 ms triggers, but
  *    blind while an SD-card or flash write holds it up;
@@ -1152,6 +1220,7 @@ static void OnPoll(uint32_t t_ms)
     bool j3Edge = false;
     auto on_edge = [&](uint32_t us) {
         if (!j3Merge.Accept(us)) return;
+        j3Clock.SetPpqn(kPpqnValues[clockPpqnCtl.Value() % 5]);
         const bool beat = j3Clock.Edge(us);              // true on beats only
         if (beat) j3Edge = true;
         /* Lock on the first measurement, then refine once per beat. */
@@ -1312,9 +1381,11 @@ static void AudioCallback(daisy::AudioHandle::InputBuffer  in,
 
     const float    sr      = hw.SampleRate();
     const float    clk     = clockPeriodSec;
-    const float    beatSec = (clk > 0.0f) ? clk : kFallbackSec;
+    const float    beatSec = (clk > 0.0f) ? clk : FreeTimeSec(freeTimeCtl.Value());
     const uint32_t edges   = clockEdges;
     const int      v1 = variant[0], v2 = variant[1], v3 = variant[2];
+    const float*   inL = in[0];
+    const float*   inR = (monoCtl.Value() == 1u) ? in[0] : in[1];   // Mono input: J1 to both
 
     crash::Mark(crash::kAudioRow1);
     /* ── Row 1: tape speed (Capicola pitch) / tape + vinyl / interval ─ */
@@ -1399,7 +1470,7 @@ static void AudioCallback(daisy::AudioHandle::InputBuffer  in,
     static float wl[kBlock], wr[kBlock];
     float*       bl = out[0];
     float*       br = out[1];
-    stretch.Process(in[0], in[1], wl, wr, n);   // always runs: keeps its history live
+    stretch.Process(inL, inR, wl, wr, n);   // always runs: keeps its history live
 
     /* Both engines always have live history (the shifter is fed even when it
      * isn't heard), and switching between Speed and Interval crossfades
@@ -1410,8 +1481,8 @@ static void AudioCallback(daisy::AudioHandle::InputBuffer  in,
     const float  ivFrom = ivMix;
     ivMix = Clamp(ivMix + (interval ? 1.0f : -1.0f) * (1.0f / 15.0f), 0.0f, 1.0f);
     const bool   shifting = (ivFrom > 0.0f) || (ivMix > 0.0f);
-    if (shifting) shifter.Process(in[0], in[1], sl, sr2, n);
-    else          shifter.Feed(in[0], in[1], n);
+    if (shifting) shifter.Process(inL, inR, sl, sr2, n);
+    else          shifter.Feed(inL, inR, n);
     const float ivStep = (ivMix - ivFrom) / (float)n;
     for (size_t i = 0; i < n; i++)
     {
@@ -1422,11 +1493,12 @@ static void AudioCallback(daisy::AudioHandle::InputBuffer  in,
             yl += g * (sl[i] - yl);
             yr += g * (sr2[i] - yr);
         }
-        bl[i] = in[0][i] + wet * (yl - in[0][i]);
-        br[i] = in[1][i] + wet * (yr - in[1][i]);
+        bl[i] = inL[i] + wet * (yl - inL[i]);
+        br[i] = inR[i] + wet * (yr - inR[i]);
     }
 
     crash::Mark(crash::kAudioAge);
+    age.SetNoise(2.0f * tapeNoiseCtl.Value(), 2.0f * vinylNoiseCtl.Value());
     age.SetParams((v1 == 1) ? tSide : 0, tAmt, mod1);
     if (age.Busy()) age.Process(bl, br, n);
 
@@ -1465,6 +1537,11 @@ static void AudioCallback(daisy::AudioHandle::InputBuffer  in,
         lastDiv = div;
     }
     space.SetDelayReverb(delayReverbCtl.Value());
+    space.SetDelayTone(delayToneCtl.Value());
+    space.SetDelayStereo(delayStereoCtl.Value());
+    space.SetPreDelay(0.1f * preDelayCtl.Value());
+    space.SetReverbTone(reverbToneCtl.Value());
+    space.SetKillDry(killDryCtl.Value() == 1u && v3 == 0);   // reverb / delay only
     if (v3 == 0)
     {
         spaceFbHeld = mod3;
@@ -1490,10 +1567,27 @@ static void AudioCallback(daisy::AudioHandle::InputBuffer  in,
         limiter.Process(bl[i], br[i]);
     }
 
+    /* Bypass all with tails set to Cut: crossfade to the dry input (~10 ms). */
+    {
+        static float cut = 0.0f;
+        const float  want = (bypassAll && bypassTailsCtl.Value() == 1u) ? 1.0f : 0.0f;
+        if (cut != want || want > 0.0f)
+        {
+            const float step = 1.0f / (0.01f * sr);
+            for (size_t i = 0; i < n; i++)
+            {
+                cut += (want > cut) ? step : -step;
+                cut = Clamp(cut, 0.0f, 1.0f);
+                bl[i] += cut * (inL[i] - bl[i]);
+                br[i] += cut * (inR[i] - br[i]);
+            }
+        }
+    }
+
     /* Tuner: listens to the input; optionally mutes the output (5 ms fade). */
     {
         const bool on = tunerOn;
-        if (on) tuner.Push(in[0], in[1], n);
+        if (on) tuner.Push(inL, inR, n);
         static float muteGain = 1.0f;
         const float  want = (on && tunerMute) ? 0.0f : 1.0f;
         if (muteGain != want || want < 1.0f)
@@ -1509,7 +1603,8 @@ static void AudioCallback(daisy::AudioHandle::InputBuffer  in,
             }
         }
     }
-    recorder.Push(bl, br, n);   // final output -> SD ring (no-op when idle)
+    if (recordPointCtl.Value() == 1u) recorder.Push(inL, inR, n);   // Pre FX: the input
+    else                              recorder.Push(bl, br, n);     // final output -> SD ring (no-op when idle)
 
     crash::Mark(healthy ? (uint32_t)crash::kRunning : (uint32_t)crash::kFirstTick);
     cpu.OnBlockEnd();
@@ -1615,6 +1710,7 @@ int main()
     drive.Init(sr);
     crash::Mark(crash::kDriveInit);
     space.Init(sr, plateMem, delayL, delayR);
+    space.UsePreDelayMemory(preDelayMem);
     crash::Mark(crash::kSpaceInit);
     chorusTrem.Init(sr, chorusMem);
     crash::Mark(crash::kChorusInit);

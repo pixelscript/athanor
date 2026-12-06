@@ -171,6 +171,9 @@ class Plate
     void Init(float sr, float* mem);
     void SetDecay(float d) { decay_ = Clamp(d, 0.0f, 0.985f); }
     void SetDamping(float d) { damp_ = Clamp(d, 0.0f, 0.95f); }
+    /** Pre-delay within the plate's own 12 ms line (longer: see Space). */
+    void SetPreDelaySamples(uint32_t s) { pre_tap_ = s < 1u ? 1u : (s > pre_len_ ? pre_len_ : s); }
+    uint32_t MaxPreDelaySamples() const { return pre_len_; }
     /** Mono in, stereo out. */
     void Tick(float in, float& out_l, float& out_r);
 
@@ -181,6 +184,7 @@ class Plate
     float lfo_ph_ = 0.0f, lfo_inc_ = 0.0f;
     DelayLine pre_;
     uint32_t  pre_len_ = 1;
+    uint32_t  pre_tap_ = 1;
     Allpass   in_ap_[4];
     Allpass   tank_ap1_[2];          // modulated
     DelayLine tank_d1_[2];
@@ -214,6 +218,20 @@ class Space
     /** Delay mode only: how much of the delay (input and echoes) also goes into
      *  the reverb, 0..1. 0 is a clean delay; 1 (default) is delay into reverb. */
     void SetDelayReverb(float send) { dly_rev_ = send < 0.0f ? 0.0f : (send > 1.0f ? 1.0f : send); }
+    /** Delay repeats' tone, 0..1: dark to bright. 0.5 (default) is the original 5.5 kHz. */
+    void SetDelayTone(float k);
+    /** Delay stereo: 0 independent channels, 1 cross-feed (default), 2 ping-pong. */
+    void SetDelayStereo(int mode) { stereo_ = mode < 0 ? 0 : (mode > 2 ? 2 : mode); }
+    /** Reverb and delay outputs only, no dry (for a send / return). */
+    void SetKillDry(bool k) { kill_dry_ = k; }
+    /** Reverb pre-delay in seconds. Up to the plate's 12 ms built in; longer
+     *  needs UsePreDelayMemory(). Default 12 ms. */
+    void SetPreDelay(float sec);
+    /** Extra memory for pre-delays past 12 ms (kPreDelayFloats floats). */
+    void UsePreDelayMemory(float* mem) { pre_x_.Init(mem, kPreDelayFloats); has_pre_x_ = true; }
+    static constexpr uint32_t kPreDelayFloats = 4608;   // 96 ms @ 48 kHz
+    /** Reverb tone, 0..1: dark to bright. 0.5 (default) is the original voicing. */
+    void SetReverbTone(float k) { tone_off_ = (0.5f - (k < 0.0f ? 0.0f : (k > 1.0f ? 1.0f : k))) * 0.6f; }
     /** Tempo changes glide like tape. With `crossfade` the delay switches to
      *  the new time through a short crossfade instead (no pitch swoop): for
      *  changing subdivision. */
@@ -244,6 +262,13 @@ class Space
     float  t_dry_ = 1.0f, t_dly_fb_ = 0.0f;
     float  rev_decay_ = 0.6f;
     float  dly_rev_ = 1.0f;
+    float  dly_hz_ = 5500.0f;
+    int    stereo_ = 1;
+    bool   kill_dry_ = false;
+    float  tone_off_ = 0.0f;
+    DelayLine pre_x_;
+    bool      has_pre_x_ = false;
+    uint32_t  pre_x_tap_ = 0;   // extra pre-delay past the plate's own, 0 = none
     int    last_side_ = -1;
 };
 
