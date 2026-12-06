@@ -4,6 +4,22 @@ All notable changes to Athanor. Versions follow [semver](https://semver.org) and
 [release-please](https://github.com/googleapis/release-please) from Conventional Commit messages.
 The version in `version.txt` is stamped into the HostLink identity at build time.
 
+## [0.7.0](https://github.com/pixelscript/athanor/compare/v0.6.0...v0.7.0) (2026-12-06)
+
+
+### Features
+
+* adding presets ([93716b6](https://github.com/pixelscript/athanor/commit/93716b6a7733b75c0503534c53a024e4ed5c3318))
+* Delay &gt; reverb setting for a clean row 3 delay ([114bb56](https://github.com/pixelscript/athanor/commit/114bb56c3fe042846649a9f1ff86dddb8c2f8af6))
+* Delay and More settings pages (delay tone, stereo, free time, clock PPQN, noise, pre-delay, reverb tone, mono, kill dry, record point, bypass tails) ([d7d588d](https://github.com/pixelscript/athanor/commit/d7d588d7f7d02110142f0cedc2df2a458bca1663))
+* Hiss setting, shimmer and room reverb types, stronger tone controls, kill dry keeps effects ([61012cd](https://github.com/pixelscript/athanor/commit/61012cd31e51423a0724c95f7661c081c6a680d0))
+* more in line with sdk, plus a whole lot more ([82b6c34](https://github.com/pixelscript/athanor/commit/82b6c34d23f39bc75f5d9c6c919ea24a90c02533))
+
+
+### Performance Improvements
+
+* skip unheard Speed render, idle drive, single-channel shimmer shifter ([9770f18](https://github.com/pixelscript/athanor/commit/9770f18267df4652c25c4038fafa1ba6dd5dc483))
+
 ## [0.6.0](https://github.com/pixelscript/athanor/compare/v0.5.0...v0.6.0) (2026-11-16)
 
 
