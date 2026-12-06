@@ -74,9 +74,23 @@ void StretchEngine::Init(float /*sample_rate*/)
 }
 
 void StretchEngine::Process(const float* in_l, const float* in_r,
-                            float* out_l, float* out_r, std::size_t n)
+                            float* out_l, float* out_r, std::size_t n, bool render)
 {
     if (n > kMaxBlock) n = kMaxBlock;
+    if (!render)
+    {
+        rec_l.AnalyzeOnlyBlock(in_l, n);
+        rec_r.AnalyzeOnlyBlock(in_r, n);
+        for (std::size_t i = 0; i < n; i++) out_l[i] = out_r[i] = 0.0f;
+        stale_ = true;
+        return;
+    }
+    if (stale_)
+    {
+        rec_l.RequestReseat();
+        rec_r.RequestReseat();
+        stale_ = false;
+    }
     rec_l.ProcessBlock(in_l, out_l, n);
     rec_r.ProcessBlock(in_r, out_r, n);
     for (std::size_t i = 0; i < n; i++) { out_l[i] *= kShaperTrim; out_r[i] *= kShaperTrim; }

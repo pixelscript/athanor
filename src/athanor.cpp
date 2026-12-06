@@ -65,8 +65,12 @@
 #include "alchemy/control/tick_timebase.h"
 #include "alchemy/midi/types.h"
 #include "alchemy/midi/usb_transport.h"
+#include "alchemy/surface/button_bank.h"
 #include "alchemy/surface/control_loop.h"
 #include "alchemy/surface/page.h"
+#include "alchemy/surface/presets.h"
+#include "alchemy/surface/settings.h"
+#include "alchemy/surface/virtual_button.h"
 #include "alchemy/surface/virtual_knob.h"
 
 #include "age.h"
@@ -153,8 +157,8 @@ static constexpr Rgb kWhite   {0xFF, 0xFF, 0xFF};
 
 static volatile uint8_t variant[3] = {0, 0, 0};
 
-/* Delay subdivision: the delay time as a multiple of the beat. B2 + B3
- * (or MIDI CC 31) steps through them, longest to shortest. */
+/* Delay subdivision: the delay time as a multiple of the beat. Hold B3 and
+ * tap B2 (or MIDI CC 31) to step through them, longest to shortest. */
 struct DelayDiv { float beats; const char* name; };
 static constexpr DelayDiv kDelayDivs[] = {
     {2.0f,        "1/2"},
@@ -170,9 +174,8 @@ static constexpr uint8_t kNumDelayDivs   = sizeof(kDelayDivs) / sizeof(kDelayDiv
 static constexpr uint8_t kDefaultDelayDiv = 2;      // one beat
 static volatile uint8_t  delayDiv        = kDefaultDelayDiv;
 /* MIDI can change the live variants and subdivision; only what was chosen
- * on the panel is written to flash and comes back at power-on. */
-static uint8_t           panelVariant[3] = {0, 0, 0};
-static uint8_t           panelDelayDiv   = kDefaultDelayDiv;
+ * on the panel (or loaded from a preset) is saved and comes back at
+ * power-on: that copy lives in the ButtonBank below. */
 static volatile bool     delayDivShow    = false;   // ring shows the choice briefly...
 static volatile uint32_t delayDivShownMs = 0;       // ...from this moment (a real timestamp, never a flag)
 static constexpr int32_t kDelayDivShowMs = 1200;
@@ -216,6 +219,7 @@ struct Gesture
     bool   down     = false;
     int8_t target   = -1;     // pot being edited this hold (-1 = none yet)
     bool   consumed = false;  // used by a chord: no variant step on release
+    bool   menuPress = false; // began in (or closed) the Settings menu: inert
     float  refAmt   = 0.0f;   // knob positions at press
     float  refMod   = 0.0f;
     uint32_t downMs = 0;      // when it went down
@@ -503,7 +507,167 @@ static Page mainPage = Page(0).Name("Athanor").Knobs(timeAmt, timeMix,
  * ═════════════════════════════════════════════════════════════════════════ */
 static AlchemyLab     hw;
 static ControlLoop    loop(hw);
-static hostlink::Host host("athanor", "Athanor", ATHANOR_VERSION, ATHANOR_GIT_HASH);
+
+/* ── Saved state: SDK presets ───────────────────────────────────────────
+ * What is saved: the three variants and the delay subdivision (host-only
+ * button state in a ButtonBank, which holds four at most), and the tuner
+ * mode, the six CV depths and the LED brightness (Settings controls). The knobs themselves are NOT saved: they
+ * always mean what they point at, so the deadband stays trustworthy.
+ *
+ * The state autosaves to preset slot 2 and is loaded from there at
+ * power-on (slot 1 is where Blas keeps its own state). The other slots are
+ * ordinary presets: save / load in the Settings menu (hold B2 + B3 for two
+ * seconds) or from the web programmer. */
+static constexpr uint8_t kStateSlot = 1;      /* "slot 2" on the panel */
+
+/* The preset store carries a 20 KB staging buffer. It goes in AXI SRAM
+ * (after the loaded image) so the fast DTCM keeps its room for the stack.
+ * That section is not zeroed at startup, which is fine: every member of
+ * Presets has an initialiser, so its constructor sets the whole object. */
+static Presets __attribute__((section(".axi_bss"))) presets(hw.seed.qspi);
+static Settings   settings(hw);
+static ButtonBank bank;
+
+static const char* const kRow1Names[3] = {"Speed", "Age", "Interval"};
+static const char* const kRow2Names[3] = {"Saturation", "Distortion", "Fuzz"};
+static const char* const kRow3Names[3] = {"Reverb / delay", "Chorus / tremolo", "Phaser / flanger"};
+static const char* const kDelayNames[kNumDelayDivs] = {
+    "1/2", "dotted 1/4", "1/4", "dotted 1/8", "1/4 triplet", "1/8", "1/8 triplet", "1/16"};
+static const char* const kTunerNames[athanor::Tuner::kNumModes] = {"C octaves", "Chromatic", "Guitar"};
+
+static void SetVariant(int r, uint8_t z)
+{
+    if (z < kNumVariants[r] && variant[r] != z) { variant[r] = z; ApplyLooks(); }
+}
+static void SetVariant1(uint8_t z) { SetVariant(0, z); }
+static void SetVariant2(uint8_t z) { SetVariant(1, z); }
+static void SetVariant3(uint8_t z) { SetVariant(2, z); }
+static void SetDelayDiv(uint8_t z) { if (z < kNumDelayDivs) delayDiv = z; }
+static void SetTunerMode(uint8_t z);
+
+static VirtualButton bVariant[3] = {
+    VirtualButton("time.variant",  "Row 1 effect").Selector(kRow1Names).Bind(SetVariant1),
+    VirtualButton("drive.variant", "Row 2 drive").Selector(kRow2Names).Bind(SetVariant2),
+    VirtualButton("space.variant", "Row 3 effect").Selector(kRow3Names).Bind(SetVariant3),
+};
+static VirtualButton bDelayDiv = VirtualButton("delay.div", "Delay subdivision")
+    .Selector(kDelayNames).Default(kDefaultDelayDiv).Bind(SetDelayDiv);
+static SelectorHandle tunerModeCtl;            /* Settings, Setup page, P2 */
+/* Settings pages: 1 Setup, 2 Delay, 3 More, 4 CV depth. */
+static SelectorHandle monoCtl;                 /* Setup P5: J1 to both channels      */
+static SelectorHandle killDryCtl;              /* Setup P6: reverb / delay wet only  */
+static KnobHandle     delayReverbCtl;          /* Delay P1: delay into reverb        */
+static KnobHandle     delayToneCtl;            /* Delay P2: repeats dark..bright      */
+static SelectorHandle delayStereoCtl;          /* Delay P3: independent / cross / ping-pong */
+static KnobHandle     freeTimeCtl;             /* Delay P4: delay time with no clock  */
+static SelectorHandle clockPpqnCtl;            /* Delay P5: J3 pulses per beat        */
+static KnobHandle     hissCtl;                 /* More P1: tape + vinyl hiss */
+static SelectorHandle reverbTypeCtl;           /* More P2 */
+static KnobHandle     preDelayCtl;             /* More P3: reverb pre-delay 0..100 ms */
+static KnobHandle     reverbToneCtl;           /* More P4 */
+static SelectorHandle recordPointCtl;          /* More P5: post / pre FX              */
+static SelectorHandle bypassTailsCtl;          /* More P6: ring out / cut             */
+static constexpr uint8_t kCvDepthPage = 3;
+static const char* const kOffOn[2]        = {"Off", "On"};
+static const char* const kStereoNames[3]  = {"Independent", "Cross-feed", "Ping-pong"};
+static const char* const kPpqnNames[5]    = {"Auto (1 / 24)", "1", "2", "4", "24"};
+static constexpr int     kPpqnValues[5]   = {0, 1, 2, 4, 24};
+static const char* const kRecordNames[2]  = {"Post FX", "Pre FX"};
+static const char* const kTailNames[2]    = {"Ring out", "Cut"};
+static const char* const kReverbTypeNames[3] = {"Plate", "Shimmer", "Room"};
+static uint16_t       tunerModeOffset = 0;
+
+/* CV depths: one Settings control per knob (page 2 of the menu, laid out
+ * like the panel). The control stores a knob position, noon = no CV; the
+ * hold-and-turn gesture writes the same value. */
+static BipolarHandle depthCtl[6];
+static uint16_t      depthOffset[6] = {};      /* where each sits in the Settings blob */
+static const char* const kDepthIdent[6] = {"cv.time.amount", "cv.time.mix", "cv.drive.amount",
+                                           "cv.drive.tone", "cv.space.amount", "cv.space.feedback"};
+static const char* const kDepthName[6]  = {"J4 > Time", "J4 > Mix", "J5 > Drive",
+                                           "J5 > Tone", "J6 > Space", "J6 > Feedback"};
+
+static inline float DepthFromPos(float pos)
+{
+    float d = (pos - 0.5f) * 2.0f;                /* -1..+1, noon = 0 */
+    if (std::fabs(d) < 0.06f) return 0.0f;        /* detent at noon   */
+    d = (d > 0.0f) ? (d - 0.06f) / 0.94f : (d + 0.06f) / 0.94f;
+    return Clamp(d, -1.0f, 1.0f);
+}
+
+static void DeclareState()
+{
+    settings.UseBrightness();                    /* page 1: P1            */
+    settings.UsePresets(presets);                /*         P3 slot, P4 save / load */
+    tunerModeCtl = settings.Page(0).Pot(kPotTopRight).Selector(kTunerNames)
+        .Ident("tuner.mode").Name("Tuner mode");
+    monoCtl = settings.Page(0).Pot(kPotBottomLeft).Selector(kOffOn).Default(0)
+        .Ident("in.mono").Name("Mono input")
+        .Help("On: J1 feeds both channels, for a mono source.");
+    killDryCtl = settings.Page(0).Pot(kPotBottomRight).Selector(kOffOn).Default(0)
+        .Ident("out.kill_dry").Name("Kill dry")
+        .Help("On: the untouched input is removed; effects and tails still come out (for a send / return).");
+    settings.Page(0).Name("Setup");
+
+    delayReverbCtl = settings.Page(1).Pot(kPotTopLeft).Knob().Default(1.0f)
+        .Color(kWhite).Ident("space.delay_reverb").Name("Delay > reverb")
+        .Help("How much of the delay also goes into the reverb. Fully down is a clean delay.");
+    delayToneCtl = settings.Page(1).Pot(kPotTopRight).Knob().Default(0.5f)
+        .Color(kWhite).Ident("space.delay_tone").Name("Delay tone")
+        .Help("The repeats: dark (each one murkier) to bright. Noon is the original.");
+    delayStereoCtl = settings.Page(1).Pot(kPotMiddleLeft).Selector(kStereoNames).Default(1)
+        .Ident("space.delay_stereo").Name("Delay stereo")
+        .Help("Independent channels, a little cross-feed (original), or ping-pong.");
+    freeTimeCtl = settings.Page(1).Pot(kPotMiddleRight).Knob().Default(0.5f)
+        .Color(kWhite).Ident("space.free_time").Name("Free time")
+        .Help("Delay time with no clock: 50 ms to 2.5 s. Noon is 375 ms.");
+    clockPpqnCtl = settings.Page(1).Pot(kPotBottomLeft).Selector(kPpqnNames).Default(0)
+        .Ident("clock.ppqn").Name("Clock in")
+        .Help("J3 pulses per beat. Auto tells 1 from 24.");
+    settings.Page(1).Name("Delay");
+
+    hissCtl = settings.Page(2).Pot(kPotTopLeft).Knob().Default(0.5f)
+        .Color(kWhite).Ident("age.hiss").Name("Hiss")
+        .Help("Tape and vinyl hiss: off to double. Noon is the original. Crackle stays.");
+    reverbTypeCtl = settings.Page(2).Pot(kPotTopRight).Selector(kReverbTypeNames).Default(0)
+        .Ident("space.reverb_type").Name("Reverb type")
+        .Help("Plate; Shimmer (plate with a soft octave above as it rings); Room (shorter, denser).");
+    preDelayCtl = settings.Page(2).Pot(kPotMiddleLeft).Knob().Default(0.12f)
+        .Color(kWhite).Ident("space.pre_delay").Name("Reverb pre-delay")
+        .Help("0 to 100 ms before the reverb starts. Default 12 ms.");
+    reverbToneCtl = settings.Page(2).Pot(kPotMiddleRight).Knob().Default(0.5f)
+        .Color(kWhite).Ident("space.reverb_tone").Name("Reverb tone")
+        .Help("Dark to bright. Noon is the original.");
+    recordPointCtl = settings.Page(2).Pot(kPotBottomLeft).Selector(kRecordNames).Default(0)
+        .Ident("rec.point").Name("Record")
+        .Help("Post FX records what you hear; Pre FX records the input, for re-amping later.");
+    bypassTailsCtl = settings.Page(2).Pot(kPotBottomRight).Selector(kTailNames).Default(0)
+        .Ident("bypass.tails").Name("Bypass tails")
+        .Help("Bypass all: let reverb and delay tails ring out, or cut straight to dry.");
+    settings.Page(2).Name("More");
+
+    settings.Page(kCvDepthPage).Name("CV depth");
+    for (uint8_t p = 0; p < 6; p++)
+        depthCtl[p] = settings.Page(kCvDepthPage).Pot(p).Bipolar()
+            .Color(kWhite).AltColor(Rgb{0x00, 0xE0, 0xFF}).CenterColor(kWhite)
+            .Ident(kDepthIdent[p]).Name(kDepthName[p]);
+    uint16_t at = 0;
+    for (uint8_t pg = 0; pg < settings.NumPages(); pg++)
+        for (uint8_t p = 0; p < kNumPots; p++)
+        {
+            if (pg == kCvDepthPage && p < 6u) depthOffset[p] = at;
+            if (pg == 0u && p == kPotTopRight) tunerModeOffset = at;
+            at = static_cast<uint16_t>(at + Settings::PersistedBytesFor(settings.KindAt(pg, p)));
+        }
+
+    bank.Global(bVariant[0]).Global(bVariant[1]).Global(bVariant[2]).Global(bDelayDiv);
+
+    presets.Manage(settings);
+    presets.Manage(bank);
+    presets.UseNames();
+}
+
+static hostlink::Host host(presets, "athanor", "Athanor", ATHANOR_VERSION, ATHANOR_GIT_HASH);
 /* SD card: the recorder writes takes; HostLink's filesystem block lets the
  * web programmer list / download them over USB. */
 static alchemy::SdCard               sdCard;
@@ -533,6 +697,7 @@ static constexpr uint16_t kBlock = 64;
 
 static athanor::StretchEngine stretch;
 static athanor::Shifter       shifter;      // Interval: time-locked pitch shifter
+static athanor::Shifter       shimmer;      // reverb shimmer: pitches the tail back into the plate
 static athanor::Age           age;
 static athanor::Drive         drive;
 static athanor::Space         space;
@@ -545,9 +710,13 @@ static float __attribute__((section(".d2_bss"), aligned(4))) plateMem[athanor::P
 static float DSY_SDRAM_BSS delayL[athanor::Space::kDelayFloats];
 static float DSY_SDRAM_BSS delayR[athanor::Space::kDelayFloats];
 static float DSY_SDRAM_BSS ageMem[2 * athanor::Age::kWowFloats];
+static float DSY_SDRAM_BSS preDelayMem[athanor::Space::kPreDelayFloats];
 static float DSY_SDRAM_BSS chorusMem[2 * athanor::ChorusTrem::kFloats];
 static float DSY_SDRAM_BSS phaserMem[2 * athanor::PhaserFlanger::kFloats];
 static float DSY_SDRAM_BSS shiftMem[athanor::Shifter::kMemFloats];
+static float DSY_SDRAM_BSS shimMem[athanor::Shifter::kMemFloats];
+/* The room reads 20+ places per sample: internal RAM, not SDRAM. */
+static float __attribute__((section(".axi_bss"), aligned(4))) roomMem[athanor::Room::kMemFloats];
 static float DSY_SDRAM_BSS tunerMem[athanor::Tuner::kMemFloats];
 
 namespace crash = athanor::crash;
@@ -582,95 +751,38 @@ static uint32_t            blockStart  = 0;
 static float               ticksPerBlockInv = 0.0f;
 
 /* ═════════════════════════════════════════════════════════════════════════
- *  Variant memory: one QSPI sector at the very top of the preset region
- *  (well clear of the SDK's preset slots and the calibration record).
+ *  Autosave: a moment after the last change the state is written to its
+ *  preset slot (one sector erase, ~50 ms).
  * ═════════════════════════════════════════════════════════════════════════ */
-static constexpr uint32_t kSaveAddr  = 0x907FF000u;
-static constexpr uint32_t kSaveMagic = 0x4E485441u;   // "ATHN"
+static uint32_t stateHash = 0, savedHash = 0, stateSinceMs = 0;
+static bool     autosaveOk = false;
+static uint8_t  hashBuf[512];
 
-struct SavedState
+static uint32_t LiveHash()
 {
-    uint32_t magic;
-    uint8_t  v[3];
-    uint8_t  version;
-    uint32_t check;
-    int8_t   depth[3];   // v2: CV depth per row's LEFT knob, -100..+100
-    uint8_t  tunerMode;  // v5: tuner mode (was padding)
-    uint32_t check2;     // v2
-    int8_t   depthR[3];  // v3: CV depth per row's RIGHT knob
-    uint8_t  delayDiv;   // v4: delay subdivision index (was padding)
-    uint32_t check3;     // v3
-};
-
-static uint32_t SaveCheck(const SavedState& s)
-{
-    return s.magic ^ (0x9E3779B9u * (1u + s.v[0] + 7u * s.v[1] + 49u * s.v[2] + 343u * s.version));
+    const size_t len = presets.SerializeLive(hashBuf, sizeof(hashBuf));
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < len; i++) { h ^= hashBuf[i]; h *= 16777619u; }
+    return h ^ (uint32_t)len;
 }
 
-static uint32_t SaveCheck2(const SavedState& s)
+static void Autosave(uint32_t t_ms, bool busy)
 {
-    uint32_t h = 0x811C9DC5u;
-    for (int i = 0; i < 3; i++) h = (h ^ (uint8_t)s.depth[i]) * 16777619u;
-    return h ^ s.check;
+    static uint32_t lastCheck = 0;
+    if (!autosaveOk || (t_ms - lastCheck) < 250u) return;
+    lastCheck = t_ms;
+    const uint32_t h = LiveHash();
+    if (h != stateHash) { stateHash = h; stateSinceMs = t_ms; return; }
+    if (h == savedHash || busy || (t_ms - stateSinceMs) < 1500u) return;
+    /* The preset area is shared with other Alchemy firmwares. If the slot
+     * holds someone else's preset, leave it alone: saving an Athanor preset
+     * there from the Settings menu takes it over. */
+    const Presets::SlotInfo info = presets.InfoFor(kStateSlot);
+    if (info.valid && !info.schema_match) return;
+    if (presets.Save(kStateSlot)) savedHash = h;
+    else                          autosaveOk = false;   /* don't hammer a failing flash */
 }
 
-static uint32_t SaveCheck3(const SavedState& s)
-{
-    uint32_t h = 0x811C9DC5u;
-    for (int i = 0; i < 3; i++) h = (h ^ (uint8_t)s.depthR[i]) * 16777619u;
-    if (s.version >= 4) h = (h ^ s.delayDiv) * 16777619u;
-    if (s.version >= 5) h = (h ^ s.tunerMode) * 16777619u;
-    return h ^ s.check2 ^ 0xA5A5A5A5u;
-}
-
-static inline int8_t DepthToSave(float d)
-{
-    return (int8_t)(d * 100.0f + (d >= 0.0f ? 0.5f : -0.5f));
-}
-
-static void LoadVariants()
-{
-    dsy_dma_invalidate_cache_for_buffer(reinterpret_cast<uint8_t*>(kSaveAddr), sizeof(SavedState));
-    SavedState s;
-    std::memcpy(&s, reinterpret_cast<const void*>(kSaveAddr), sizeof(s));
-    if (s.magic != kSaveMagic || s.check != SaveCheck(s)) return;
-    if (s.version < 1 || s.version > 5) return;
-    for (int r = 0; r < 3; r++)
-        if (s.v[r] < kNumVariants[r]) variant[r] = s.v[r];
-    if (s.version >= 2 && s.check2 == SaveCheck2(s))
-    {
-        /* v2 depths were the amount (left) knobs. */
-        for (int r = 0; r < 3; r++)
-            cvDepth[kAmtPot[r]] = Clamp((float)s.depth[r] / 100.0f, -1.0f, 1.0f);
-        if (s.version >= 3 && s.check3 == SaveCheck3(s))
-        {
-            for (int r = 0; r < 3; r++)
-                cvDepth[kModPot[r]] = Clamp((float)s.depthR[r] / 100.0f, -1.0f, 1.0f);
-            if (s.version >= 4 && s.delayDiv < kNumDelayDivs) delayDiv = s.delayDiv;
-            if (s.version >= 5 && s.tunerMode < athanor::Tuner::kNumModes) tunerMode = s.tunerMode;
-        }
-    }
-}
-
-static void SaveVariants()
-{
-    SavedState s{};
-    s.magic   = kSaveMagic;
-    for (int r = 0; r < 3; r++) s.v[r] = panelVariant[r];
-    s.version = 5;
-    s.check   = SaveCheck(s);
-    for (int r = 0; r < 3; r++) s.depth[r] = DepthToSave(cvDepth[kAmtPot[r]]);
-    s.check2  = SaveCheck2(s);
-    for (int r = 0; r < 3; r++) s.depthR[r] = DepthToSave(cvDepth[kModPot[r]]);
-    s.delayDiv = panelDelayDiv;
-    s.tunerMode = tunerMode;
-    s.check3  = SaveCheck3(s);
-    hw.seed.qspi.Erase(kSaveAddr, kSaveAddr + 4096u);
-    hw.seed.qspi.Write(kSaveAddr, sizeof(s), reinterpret_cast<uint8_t*>(&s));
-    dsy_dma_invalidate_cache_for_buffer(reinterpret_cast<uint8_t*>(kSaveAddr), sizeof(s));
-}
-
-static uint32_t dirtyMs = 0;   // last variant change (0 = saved)
 static volatile bool healthy = false;   // survived the first 5 s
 
 /* ═════════════════════════════════════════════════════════════════════════
@@ -678,7 +790,14 @@ static volatile bool healthy = false;   // survived the first 5 s
  * ═════════════════════════════════════════════════════════════════════════ */
 static constexpr float    kClkHiV      = 1.5f;
 static constexpr float    kClkLoV      = 0.6f;
-static constexpr float    kFallbackSec = 0.375f;
+static constexpr float    kFallbackSec = 0.375f;   // Free time at noon
+/** Delay time with no clock (Settings, Delay P4): 50 ms .. 2.5 s, noon exactly 375 ms. */
+static inline float FreeTimeSec(float k)
+{
+    k = Clamp(k, 0.0f, 1.0f);
+    return (k < 0.5f) ? kFallbackSec * std::pow(0.05f / kFallbackSec, (0.5f - k) * 2.0f)
+                      : kFallbackSec * std::pow(2.5f / kFallbackSec, (k - 0.5f) * 2.0f);
+}
 /* J3 has two watchers, merged into one stream of edges (see EdgeMerge):
  *  - the control loop, every millisecond: fast enough for 1 ms triggers, but
  *    blind while an SD-card or flash write holds it up;
@@ -735,6 +854,13 @@ static uint32_t             midiNowMs = 0;
 
 static void ApplyLooks();
 
+static void SetTunerMode(uint8_t z)
+{
+    if (z >= athanor::Tuner::kNumModes) return;
+    tunerMode = z;
+    if (tunerOn) tuner.SetMode((athanor::Tuner::Mode)tunerMode);
+}
+
 static void SetTuner(bool on)
 {
     if (on == tunerOn) return;
@@ -771,7 +897,7 @@ static bool OnMidiEvent(const midi::Event& e)
                 const int r = cc - kCcVariant;
                 uint8_t   n = (uint8_t)((v * 3u) / 128u);
                 if (n >= kNumVariants[r]) n = (uint8_t)(kNumVariants[r] - 1u);
-                if (n != variant[r]) { variant[r] = n; ApplyLooks(); }   // not saved to flash
+                if (n != variant[r]) { variant[r] = n; ApplyLooks(); }   // live only: not saved
             }
             else if (cc == kCcRecord)
             {
@@ -785,7 +911,7 @@ static bool OnMidiEvent(const midi::Event& e)
             else if (cc == kCcDelayDiv)
             {
                 const uint8_t n = (uint8_t)((v * kNumDelayDivs) / 128u);
-                if (n != delayDiv) { delayDiv = n; delayDivShownMs = midiNowMs; delayDivShow = true; }   // not saved to flash
+                if (n != delayDiv) { delayDiv = n; delayDivShownMs = midiNowMs; delayDivShow = true; }   // live only: not saved
             }
             break;
         }
@@ -809,12 +935,43 @@ static void OnPoll(uint32_t t_ms)
         midiClock.Poll(midiTime.NowUs());
     }
 
+    /* Settings menu (hold B2 + B3 for two seconds): while it is open the
+     * buttons and knobs belong to it. Every effect keeps the value it had,
+     * and afterwards a knob that was turned in the menu stays held until it
+     * is brought back (the same pickup as after a depth edit). */
+    const bool   menu = settings.IsActive();
+    static bool  wasMenu = false;
+    if (menu && !wasMenu)
+    {
+        for (int b = 0; b < 3; b++)
+        {
+            const uint8_t pa = kAmtPot[b], pm = kModPot[b];
+            if (!catching[pa]) heldVal[pa] = amtValue[b];
+            if (!catching[pm]) heldVal[pm] = modValue[b];
+            catching[pa] = catching[pm] = true;
+            editing[b] = -1;
+            gesture[b].target   = -1;
+            gesture[b].consumed = true;
+        }
+    }
+    const bool menuEdge = menu || wasMenu;   /* a press now is the menu's */
+    wasMenu = menu;
+
+    /* Two buttons down is a chord or a combo, never a tap or a depth edit. */
+    {
+        int downNow = 0;
+        for (int b = 0; b < 3; b++) if (hw.buttons[b].Pressed()) downNow++;
+        if (downNow >= 2)
+            for (int b = 0; b < 3; b++) if (gesture[b].down) gesture[b].consumed = true;
+    }
+
     /* Buttons. A tap (release without turning anything) steps that row to its
      * next variant. Hold + turn either knob of the row to set that knob's CV
      * depth: the first knob moved becomes the target for this hold. Its own
      * value is held meanwhile, and afterwards stays held until the knob is
      * brought back to it (pickup), so nothing jumps. */
     static VirtualKnob* const kAmtKnob[3] = {&timeAmt, &driveAmt, &spaceAmt};
+    static float depthLastPos = -1.0f;       /* last knob position written as a depth */
     for (int b = 0; b < 3; b++)
     {
         Gesture&      gs = gesture[b];
@@ -824,28 +981,34 @@ static void OnPoll(uint32_t t_ms)
         {
             gs.down      = true;
             gs.target    = -1;
-            gs.consumed  = false;
+            gs.consumed  = menuEdge;
+            gs.menuPress = menuEdge;
             gs.downMs    = t_ms;
             gs.refAmt    = ka;
             gs.refMod    = km;
             if (!catching[pa]) heldVal[pa] = amtValue[b];
             if (!catching[pm]) heldVal[pm] = modValue[b];
         }
-        if (gs.down && gs.target < 0 && !gs.consumed && !tunerOn)   // (no depth editing in the tuner)
+        if (gs.down && gs.target < 0 && !gs.consumed && !tunerOn && !menu)   // (no depth editing in the tuner)
         {
             if (std::fabs(km - gs.refMod) > 0.02f)      gs.target = (int8_t)pm;
             else if (std::fabs(ka - gs.refAmt) > 0.02f) gs.target = (int8_t)pa;
             if (gs.target >= 0)
             {
-                editing[b] = gs.target;
+                editing[b]   = gs.target;
+                depthLastPos = -1.0f;        /* always write the first position */
             }
         }
         if (gs.down && gs.target >= 0)
         {
-            float d = (phys[gs.target] - 0.5f) * 2.0f;    // -1..+1, noon = 0
-            if (std::fabs(d) < 0.06f) d = 0.0f;           // detent at noon
-            else d = (d > 0.0f) ? (d - 0.06f) / 0.94f : (d + 0.06f) / 0.94f;
-            cvDepth[gs.target] = Clamp(d, -1.0f, 1.0f);
+            /* The knob's position becomes the depth control's value. */
+            const float pos = Clamp(phys[gs.target], 0.0f, 1.0f);
+            if (std::fabs(pos - depthLastPos) >= 0.002f)
+            {
+                depthLastPos = pos;
+                settings.SetSerializedField(depthOffset[gs.target], reinterpret_cast<const uint8_t*>(&pos),
+                                            sizeof(float), phys);
+            }
         }
         if (hw.buttons[b].FallingEdge() && gs.down)
         {
@@ -854,16 +1017,15 @@ static void OnPoll(uint32_t t_ms)
             {
                 editing[b]          = -1;
                 catching[gs.target] = true;
-                dirtyMs = t_ms ? t_ms : 1u;
             }
             else if (!gs.consumed && tunerOn)
             {
                 /* Tuner: B1 next mode, B2 mute, B3 leave. */
                 if (b == 0)
                 {
-                    tunerMode = (uint8_t)((tunerMode + 1u) % athanor::Tuner::kNumModes);
-                    tuner.SetMode((athanor::Tuner::Mode)tunerMode);
-                    dirtyMs = t_ms ? t_ms : 1u;
+                    const uint8_t next = (uint8_t)((tunerMode + 1u) % athanor::Tuner::kNumModes);
+                    settings.SetSerializedField(tunerModeOffset, &next, 1u, phys);   // saved
+                    SetTunerMode(next);
                 }
                 else if (b == 1) tunerMute = !tunerMute;
                 else             SetTuner(false);
@@ -871,9 +1033,8 @@ static void OnPoll(uint32_t t_ms)
             else if (!gs.consumed)
             {
                 variant[b] = (uint8_t)((variant[b] + 1u) % kNumVariants[b]);
-                panelVariant[b] = variant[b];    // a panel choice: this is what gets saved
+                bank.SetZone(bVariant[b], variant[b]);   // a panel choice: this is what gets saved
                 ApplyLooks();
-                dirtyMs = t_ms ? t_ms : 1u;
             }
         }
 
@@ -882,14 +1043,17 @@ static void OnPoll(uint32_t t_ms)
         const bool holdM = (editing[b] == (int8_t)pm) || catching[pm];
         amtValue[b] = holdA ? heldVal[pa] : kAmtKnob[b]->Norm();
         modValue[b] = holdM ? heldVal[pm] : km;
-        if (editing[b] != (int8_t)pa && catching[pa] && std::fabs(ka - heldVal[pa]) < 0.025f) catching[pa] = false;
-        if (editing[b] != (int8_t)pm && catching[pm] && std::fabs(km - heldVal[pm]) < 0.025f) catching[pm] = false;
+        if (!menu)
+        {
+            if (editing[b] != (int8_t)pa && catching[pa] && std::fabs(ka - heldVal[pa]) < 0.025f) catching[pa] = false;
+            if (editing[b] != (int8_t)pm && catching[pm] && std::fabs(km - heldVal[pm]) < 0.025f) catching[pm] = false;
+        }
     }
 
     /* B2 held on its own for two seconds, nothing turned: tuner on / off. */
     {
         Gesture& g2 = gesture[1];
-        if (g2.down && !g2.consumed && g2.target < 0 && !gesture[0].down && !gesture[2].down
+        if (!menu && g2.down && !g2.consumed && g2.target < 0 && !gesture[0].down && !gesture[2].down
             && (t_ms - g2.downMs) >= kTunerHoldMs)
         {
             g2.consumed = true;              // releasing it does nothing more
@@ -908,7 +1072,8 @@ static void OnPoll(uint32_t t_ms)
         Gesture& g1 = gesture[0];
         Gesture& g2 = gesture[1];
         static bool chordHeld = false;
-        const bool both = !tunerOn && g1.down && g2.down && g1.target < 0 && g2.target < 0 && !gesture[2].down;
+        const bool both = !tunerOn && !menu && g1.down && g2.down && !g1.menuPress && !g2.menuPress
+                          && g1.target < 0 && g2.target < 0 && !gesture[2].down;
         if (both)
         {
             g1.consumed = g2.consumed = true;
@@ -923,29 +1088,33 @@ static void OnPoll(uint32_t t_ms)
         bypassAll = bypassLatch || bypassGate;
     }
 
-    /* B2 + B3 together: next delay subdivision (wraps). The bottom-right ring
-     * shows which one for a moment. */
+    /* Hold B3 and tap B2: next delay subdivision (wraps); keep B3 held and
+     * tap again to step on. The bottom-right ring shows which one for a
+     * moment. It has to be a quick tap: B2 + B3 held together for two
+     * seconds opens the Settings menu instead. */
     {
         Gesture& g2 = gesture[1];
         Gesture& g3 = gesture[2];
-        static bool chordHeld = false;
-        const bool both = !tunerOn && g2.down && g3.down && g2.target < 0 && g3.target < 0 && !gesture[0].down;
-        if (both)
+        static bool     armed   = false;     /* B2 went down while B3 was held */
+        static bool     prev2   = false;
+        const bool      down2   = g2.down;
+        if (down2 && !prev2)
+            armed = !tunerOn && !menu && !g2.menuPress && !g3.menuPress && g3.down && g3.target < 0
+                    && !gesture[0].down && g3.downMs != g2.downMs;
+        if (!down2 && prev2)
         {
-            g2.consumed = g3.consumed = true;
-            if (!chordHeld)
+            if (armed && !menu && g3.down && !gesture[0].down && (t_ms - g2.downMs) < 400u)
             {
-                chordHeld       = true;
                 delayDiv        = (uint8_t)((delayDiv + 1u) % kNumDelayDivs);
-                panelDelayDiv   = delayDiv;      // a panel choice: this is what gets saved
+                bank.SetZone(bDelayDiv, delayDiv);   // a panel choice: this is what gets saved
                 delayDivShownMs = t_ms;
                 delayDivShow    = true;
-                dirtyMs         = t_ms ? t_ms : 1u;
                 debug.Info("Delay: %s", kDelayDivs[delayDiv].name);
             }
+            armed = false;
         }
-        else
-            chordHeld = false;   // either button up: the next press together fires again
+        if (gesture[0].down || menu) armed = false;
+        prev2 = down2;
         if (delayDivShow && (int32_t)(t_ms - delayDivShownMs) >= kDelayDivShowMs) delayDivShow = false;
     }
 
@@ -956,7 +1125,8 @@ static void OnPoll(uint32_t t_ms)
         Gesture& g3 = gesture[2];
         static uint32_t chordSinceMs = 0;
         static bool     chordFired   = false;
-        const bool both = g1.down && g3.down && g1.target < 0 && g3.target < 0;
+        const bool both = !menu && g1.down && g3.down && !g1.menuPress && !g3.menuPress
+                          && g1.target < 0 && g3.target < 0;
         if (both)
         {
             g1.consumed = g3.consumed = true;   // a chord is never a tap
@@ -1030,15 +1200,17 @@ static void OnPoll(uint32_t t_ms)
         cvLp[r] += 0.2f * (v - cvLp[r]);
         float vv = cvLp[r];
         if (std::fabs(vv) < 0.04f) vv = 0.0f;
+        cvDepth[kAmtPot[r]]  = DepthFromPos(depthCtl[kAmtPot[r]].Value() * 0.5f + 0.5f);
+        cvDepth[kModPot[r]]  = DepthFromPos(depthCtl[kModPot[r]].Value() * 0.5f + 0.5f);
         cvOffset[kAmtPot[r]] = cvDepth[kAmtPot[r]] * vv * 0.1f;
         cvOffset[kModPot[r]] = cvDepth[kModPot[r]] * vv * 0.1f;
     }
-    /* Save 1.5 s after the last change (one sector erase, ~50 ms). */
-    if (dirtyMs != 0 && (t_ms - dirtyMs) > 1500u)
-    {
-        dirtyMs = 0;
-        SaveVariants();
-    }
+    /* Tuner mode chosen in the menu, the browser or a loaded preset. */
+    if (tunerModeCtl.Value() != tunerMode) SetTunerMode(tunerModeCtl.Value());
+
+    /* Save 1.5 s after the last change, once the panel is at rest and no
+     * take is being recorded (the erase would hold the SD writer up). */
+    Autosave(t_ms, menu || recorder.Active() || gesture[0].down || gesture[1].down || gesture[2].down);
 
     /* Keep the audio thread's J3 reading in step with the calibrated one
      * (slowly, and only while the two agree, i.e. not mid-edge). */
@@ -1053,6 +1225,7 @@ static void OnPoll(uint32_t t_ms)
     bool j3Edge = false;
     auto on_edge = [&](uint32_t us) {
         if (!j3Merge.Accept(us)) return;
+        j3Clock.SetPpqn(kPpqnValues[clockPpqnCtl.Value() % 5]);
         const bool beat = j3Clock.Edge(us);              // true on beats only
         if (beat) j3Edge = true;
         /* Lock on the first measurement, then refine once per beat. */
@@ -1139,6 +1312,7 @@ static bool FlashColour(uint32_t now, Rgb& c)
 
 static void OnRender(uint32_t /*t_ms*/)
 {
+    if (settings.IsActive()) return;        /* the menu paints its own panel */
     const uint32_t now = daisy::System::GetNow();
     Rgb flash;
     const bool flashing = FlashColour(now, flash);
@@ -1212,9 +1386,11 @@ static void AudioCallback(daisy::AudioHandle::InputBuffer  in,
 
     const float    sr      = hw.SampleRate();
     const float    clk     = clockPeriodSec;
-    const float    beatSec = (clk > 0.0f) ? clk : kFallbackSec;
+    const float    beatSec = (clk > 0.0f) ? clk : FreeTimeSec(freeTimeCtl.Value());
     const uint32_t edges   = clockEdges;
     const int      v1 = variant[0], v2 = variant[1], v3 = variant[2];
+    const float*   inL = in[0];
+    const float*   inR = (monoCtl.Value() == 1u) ? in[0] : in[1];   // Mono input: J1 to both
 
     crash::Mark(crash::kAudioRow1);
     /* ── Row 1: tape speed (Capicola pitch) / tape + vinyl / interval ─ */
@@ -1299,7 +1475,6 @@ static void AudioCallback(daisy::AudioHandle::InputBuffer  in,
     static float wl[kBlock], wr[kBlock];
     float*       bl = out[0];
     float*       br = out[1];
-    stretch.Process(in[0], in[1], wl, wr, n);   // always runs: keeps its history live
 
     /* Both engines always have live history (the shifter is fed even when it
      * isn't heard), and switching between Speed and Interval crossfades
@@ -1310,8 +1485,12 @@ static void AudioCallback(daisy::AudioHandle::InputBuffer  in,
     const float  ivFrom = ivMix;
     ivMix = Clamp(ivMix + (interval ? 1.0f : -1.0f) * (1.0f / 15.0f), 0.0f, 1.0f);
     const bool   shifting = (ivFrom > 0.0f) || (ivMix > 0.0f);
-    if (shifting) shifter.Process(in[0], in[1], sl, sr2, n);
-    else          shifter.Feed(in[0], in[1], n);
+
+    /* Capicola always keeps its history, but only renders when it's heard. */
+    const bool stretchHeard = wet > 1.0e-5f && (ivFrom < 1.0f || ivMix < 1.0f);
+    stretch.Process(inL, inR, wl, wr, n, stretchHeard);
+    if (shifting) shifter.Process(inL, inR, sl, sr2, n);
+    else          shifter.Feed(inL, inR, n);
     const float ivStep = (ivMix - ivFrom) / (float)n;
     for (size_t i = 0; i < n; i++)
     {
@@ -1322,11 +1501,12 @@ static void AudioCallback(daisy::AudioHandle::InputBuffer  in,
             yl += g * (sl[i] - yl);
             yr += g * (sr2[i] - yr);
         }
-        bl[i] = in[0][i] + wet * (yl - in[0][i]);
-        br[i] = in[1][i] + wet * (yr - in[1][i]);
+        bl[i] = inL[i] + wet * (yl - inL[i]);
+        br[i] = inR[i] + wet * (yr - inR[i]);
     }
 
     crash::Mark(crash::kAudioAge);
+    age.SetHiss(2.0f * hissCtl.Value());
     age.SetParams((v1 == 1) ? tSide : 0, tAmt, mod1);
     if (age.Busy()) age.Process(bl, br, n);
 
@@ -1364,35 +1544,88 @@ static void AudioCallback(daisy::AudioHandle::InputBuffer  in,
         space.SetDelaySeconds(beatSec * kDelayDivs[div].beats, lastDiv != 0xFF && div != lastDiv);
         lastDiv = div;
     }
+    space.SetDelayReverb(delayReverbCtl.Value());
+    space.SetDelayTone(delayToneCtl.Value());
+    space.SetDelayStereo(delayStereoCtl.Value());
+    space.SetPreDelay(0.1f * preDelayCtl.Value());
+    space.SetReverbTone(reverbToneCtl.Value());
+    space.SetReverbType(reverbTypeCtl.Value());
+
+    /* Kill dry: take out only the untouched input (what row 1 lets through
+     * clean). Tape / vinyl, drive, chorus and phaser reshape the whole signal,
+     * so while one is engaged its output counts as effect and stays. */
+    static float cleanL[kBlock], cleanR[kBlock];
+    static float killSm = 0.0f;
+    const bool  insert  = (v1 == 1 && tSide != 0) || dSide != 0 || ((v3 == 1 || v3 == 2) && sSide != 0);
+    const float killTgt = (killDryCtl.Value() == 1u && !insert) ? 1.0f : 0.0f;
+    const bool  killing = killTgt > 0.0f || killSm > 0.0f;
+    if (killing)
+    {
+        const float k = 1.0f / (0.02f * sr);   // ~20 ms
+        for (size_t i = 0; i < n; i++)
+        {
+            killSm += k * (killTgt - killSm);
+            if (killSm < 1.0e-4f && killTgt == 0.0f) killSm = 0.0f;
+            cleanL[i] = killSm * (1.0f - wet) * inL[i];
+            cleanR[i] = killSm * (1.0f - wet) * inR[i];
+        }
+    }
     if (v3 == 0)
     {
         spaceFbHeld = mod3;
         space.SetParams(sSide, sAmt, mod3);
-        spaceAsleep = false;
-        spaceQuiet  = 0;
+        if (sSide != 0) { spaceAsleep = false; spaceQuiet = 0; }
     }
     else
         space.SetParams(0, 0.0f, spaceFbHeld);   // sends closed, tails ring out
     if (!spaceAsleep)
     {
-        space.Process(bl, br, n);
-        if (v3 != 0)
+        space.Process(bl, br, n, killing ? cleanL : nullptr, killing ? cleanR : nullptr);
+        if (space.ShimmerActive())
         {
-            /* Sleep once the tail has been below -80 dB for a second. */
+            shimmer.SetRatio(space.ShimmerRatio());
+            shimmer.Process(space.ShimmerSend(), space.ShimmerSend(),
+                            space.ShimmerReturn(), space.ShimmerReturn(), n);
+        }
+        else
+            shimmer.Feed(space.ShimmerSend(), space.ShimmerSend(), n);
+        if (v3 != 0 || sSide == 0)
+        {
+            /* Nothing new going in: sleep once the tail has been below
+             * -80 dB for a second. */
             spaceQuiet = (space.WetPeak() < 1.0e-4f) ? spaceQuiet + 1u : 0u;
             if (spaceQuiet > (uint32_t)(sr / (float)kBlock)) spaceAsleep = true;
         }
     }
+    else if (killing)
+        for (size_t i = 0; i < n; i++) { bl[i] -= cleanL[i]; br[i] -= cleanR[i]; }
 
     for (size_t i = 0; i < n; i++)
     {
         limiter.Process(bl[i], br[i]);
     }
 
+    /* Bypass all with tails set to Cut: crossfade to the dry input (~10 ms). */
+    {
+        static float cut = 0.0f;
+        const float  want = (bypassAll && bypassTailsCtl.Value() == 1u) ? 1.0f : 0.0f;
+        if (cut != want || want > 0.0f)
+        {
+            const float step = 1.0f / (0.01f * sr);
+            for (size_t i = 0; i < n; i++)
+            {
+                cut += (want > cut) ? step : -step;
+                cut = Clamp(cut, 0.0f, 1.0f);
+                bl[i] += cut * (inL[i] - bl[i]);
+                br[i] += cut * (inR[i] - br[i]);
+            }
+        }
+    }
+
     /* Tuner: listens to the input; optionally mutes the output (5 ms fade). */
     {
         const bool on = tunerOn;
-        if (on) tuner.Push(in[0], in[1], n);
+        if (on) tuner.Push(inL, inR, n);
         static float muteGain = 1.0f;
         const float  want = (on && tunerMute) ? 0.0f : 1.0f;
         if (muteGain != want || want < 1.0f)
@@ -1408,7 +1641,8 @@ static void AudioCallback(daisy::AudioHandle::InputBuffer  in,
             }
         }
     }
-    recorder.Push(bl, br, n);   // final output -> SD ring (no-op when idle)
+    if (recordPointCtl.Value() == 1u) recorder.Push(inL, inR, n);   // Pre FX: the input
+    else                              recorder.Push(bl, br, n);     // final output -> SD ring (no-op when idle)
 
     crash::Mark(healthy ? (uint32_t)crash::kRunning : (uint32_t)crash::kFirstTick);
     cpu.OnBlockEnd();
@@ -1472,6 +1706,8 @@ static void SafeRender(uint32_t t_ms)
     crash::Acknowledge();   // next power-on boots normally again
 
     hw.Init(daisy::SaiHandle::Config::SampleRate::SAI_48KHZ, kBlock);
+    DeclareState();                          /* the host describes the same state; nothing is loaded */
+    presets.Init();
     loop.Use(host).OnRender(SafeRender);
     for (;;) loop.Tick();
 }
@@ -1485,9 +1721,20 @@ int main()
     const float sr = hw.SampleRate();
     crash::Mark(crash::kHwInit);
 
-    LoadVariants();
-    for (int r = 0; r < 3; r++) panelVariant[r] = variant[r];
-    panelDelayDiv = delayDiv;
+    /* Saved state. BootLoad lets the host capture the factory defaults (and
+     * loads slot 1 if it happens to hold an Athanor preset); Athanor's own
+     * state, when there is one, then loads from its slot. */
+    DeclareState();
+    presets.Init();
+    presets.BootLoad();
+    presets.Load(kStateSlot);
+    for (int r = 0; r < 3; r++)
+        if (bVariant[r].Zone() < kNumVariants[r]) variant[r] = bVariant[r].Zone();
+    if (bDelayDiv.Zone() < kNumDelayDivs) delayDiv = bDelayDiv.Zone();
+    if (tunerModeCtl.Value() < athanor::Tuner::kNumModes) tunerMode = tunerModeCtl.Value();
+    for (int p = 0; p < 6; p++) cvDepth[p] = DepthFromPos(depthCtl[p].Value() * 0.5f + 0.5f);
+    autosaveOk = presets.FitsInSlot() && presets.LiveSize() <= sizeof(hashBuf);
+    stateHash = savedHash = autosaveOk ? LiveHash() : 0u;
     crash::Mark(crash::kLoadVariants);
     modStyle[0] = {{0, 0, 0}, false, false, 0};
     modStyle[1] = {{0, 0, 0}, true, false, 1};    // tone: bipolar from noon
@@ -1501,11 +1748,14 @@ int main()
     drive.Init(sr);
     crash::Mark(crash::kDriveInit);
     space.Init(sr, plateMem, delayL, delayR);
+    space.UsePreDelayMemory(preDelayMem);
+    space.UseRoomMemory(roomMem);
     crash::Mark(crash::kSpaceInit);
     chorusTrem.Init(sr, chorusMem);
     crash::Mark(crash::kChorusInit);
     phaserFlanger.Init(sr, phaserMem);
     shifter.Init(sr, shiftMem);
+    shimmer.Init(sr, shimMem);
     tuner.Init(sr, tunerMem);
     crash::Mark(crash::kPhaserInit);
 
@@ -1538,10 +1788,13 @@ int main()
     }
     debug.Info("Athanor " ATHANOR_VERSION " (" ATHANOR_GIT_HASH "), Alchemy SDK " ALCHEMY_SDK_VERSION);
     if (!midiReady) debug.Warn("USB MIDI did not start");
+    if (!autosaveOk) debug.Warn("State too large to autosave");
     cpu.Init(sr, kBlock);
     ticksPerBlockInv = sr / ((float)daisy::System::GetTickFreq() * (float)kBlock);
 
     loop.Use(mainPage)
+        .Use(settings)
+        .Use(bank)
         .Use(host)
         .OnPoll(OnPoll)
         .OnRender(OnRender);

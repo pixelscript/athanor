@@ -88,6 +88,7 @@ private:
     float  punchFade;     // Athanor: one-shot fade override for the next Punch (0 = curFade)
 
     bool  pendingSeed;    // spawn a fresh voice on the next render block
+    bool  pendingReseat;  // Athanor: hard reseat on the next render block
     bool  firedThisBlock; // detector auto-fired this block (stereo-guard edge; NOT forced slices)
     int   lastBlockSize;
 
@@ -244,6 +245,7 @@ public:
         currentState   = State::STOPPED;
         currentRequest = Request::NONE;
         pendingSeed    = false;
+        pendingReseat  = false;
         firedThisBlock = false;
         lastBlockSize  = 0;
         trigGate       = 0.0f;
@@ -340,6 +342,32 @@ public:
         currentRequest = Request::NONE;
     }
 
+    // Athanor: LIVE_EFFECT capture without rendering, for when the output
+    // isn't heard. History, keyframes and onsets stay exactly as live; call
+    // RequestReseat() before rendering again.
+    inline void AnalyzeOnlyBlock(const float* in, size_t size) {
+        lastBlockSize  = (int)size;
+        firedThisBlock = false;
+        if (currentRequest != Request::NONE) HandleRequest();
+        if (currentState != State::LIVE_EFFECT) return;
+        for (size_t i = 0; i < size; i++) {
+            analyzer.Analyze(in[i]);
+            if (autoSlice) detector.Analyze(in[i]);
+            if (Onset(in[i])) onsets.Push((double)analyzer.WriteHead() - 49.0);
+        }
+        if (trigGate > 0.0f) trigGate -= (float)size;
+        pendingSeed = false;
+        float gap = 0.5f * curFade;
+        const float cap = curFade - 2.0f * (float)size;
+        if (gap > cap) gap = cap;
+        if (gap < 1.0f) gap = 1.0f;
+        analyzer.GuardKeyframe((double)gap);
+    }
+
+    // Athanor: on the next rendered block, seat the grain at the tap with no
+    // crossfade (the other grain is stale after AnalyzeOnlyBlock).
+    void RequestReseat() { pendingReseat = true; }
+
     inline void ProcessBlock(const float* in, float* out, size_t size) {
         lastBlockSize  = (int)size;
         firedThisBlock = false;
@@ -404,6 +432,10 @@ public:
                 {
                     pendingSeed = true;
                     punchFade   = loopFade;   // long, smooth loop-back
+                }
+                if (pendingReseat) {
+                    Punch(); xGain = 1.0f; xStep = 0.0f; trigGate = curFade;
+                    pendingReseat = false; pendingSeed = false;
                 }
                 if (pendingSeed) { Punch(); pendingSeed = false; }
                 TrackPitch();

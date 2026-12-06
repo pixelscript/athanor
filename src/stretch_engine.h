@@ -35,9 +35,11 @@ class StretchEngine
 
     void Init(float sample_rate);
 
-    /** Wet-only stereo process. n <= kMaxBlock. */
+    /** Wet-only stereo process. n <= kMaxBlock. With render false (nobody
+     *  hears it) only the history is kept and the outputs are zeroed: about
+     *  half the cost. Rendering again re-seats the grains at "now". */
     void Process(const float* in_l, const float* in_r,
-                 float* out_l, float* out_r, std::size_t n);
+                 float* out_l, float* out_r, std::size_t n, bool render = true);
 
     void SetStretch(float s);              // 0 = freeze, 1 = realtime, >1 = faster
     void SetSpeedLagSamples(double lag);   // speed-up: how far back each grain starts
@@ -49,6 +51,7 @@ class StretchEngine
 
   private:
     uint32_t slice_count_ = 0;
+    bool     stale_ = false;
 };
 
 } // namespace athanor
