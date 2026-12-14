@@ -173,7 +173,8 @@ class PulseClock
  * control loop. The control loop can be held up for several milliseconds (an
  * SD card write, a flash save), long enough to miss a clock pulse outright;
  * the audio callback never is, so it does the watching and timestamps each
- * edge. Single producer (audio), single consumer (control loop), no locks.
+ * edge. Single producer (Athanor polls it from a 4 kHz timer interrupt),
+ * single consumer (control loop), no locks.
  */
 class EdgeCapture
 {

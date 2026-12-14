@@ -178,6 +178,8 @@ class Plate
     void Tick(float in, float& out_l, float& out_r);
     /** Silence the tank (its memory and filter states). */
     void Clear();
+    float* Mem() { return mem_; }
+    void ResetState() { bw_z_ = damp_z1_ = damp_z2_ = fb_l_ = fb_r_ = 0.0f; }
 
   private:
     float* mem_ = nullptr;
@@ -213,6 +215,8 @@ class Room
 
     void Init(float sr, float* mem);
     void Clear();
+    float* Mem() { return mem_; }
+    void ResetState() { for (float& d : damp_) d = 0.0f; }
     /** RT60 in seconds. */
     void SetDecay(float rt60);
     void SetDampingHz(float hz) { damp_a_ = 1.0f - std::exp(-2.0f * kPi * hz / sr_); }
@@ -292,6 +296,13 @@ class Space
                  const float* clean_l = nullptr, const float* clean_r = nullptr);
     /** Peak of the wet (reverb + echo) output over the last Process(). */
     float WetPeak() const { return wet_peak_; }
+    /** End the tails early: fade the wet out over `fade_s`, then clear the
+     *  memory a small slice per block (cheap). Then TakeCleared() is true once. */
+    void CutTails(float fade_s);
+    /** Input back while still fading: fade the wet back in instead. */
+    void CancelCut() { if (cut_state_ == 1) cut_dir_ = 1.0f; }
+    bool Cutting() const { return cut_state_ != 0; }
+    bool TakeCleared() { const bool c = cleared_; cleared_ = false; return c; }
 
   private:
     float wet_peak_ = 0.0f;
@@ -329,6 +340,13 @@ class Space
      * one fades out (no new input), then the new one is cleared and starts. */
     int       cur_rev_ = 0;           // running: 0 plate, 1 room
     uint32_t  dly_quiet_ = 0;       // blocks the delay has been silent
+    uint32_t  dly_zero_ = 0;        // zeros written to the delay lines in a row
+    int       cut_state_ = 0;       // 0 running, 1 fading the wet out, 2 clearing
+    float     cut_gain_ = 1.0f, cut_step_ = 0.0f, cut_dir_ = -1.0f;
+    uint32_t  clear_region_ = 0, clear_pos_ = 0, clear_blocks_ = 0;
+    bool      cleared_ = false;
+    bool      ClearStep();
+    void      FinishClear();
     float     sw_gain_ = 1.0f, sw_in_ = 1.0f, sw_step_ = 0.0f, sw_up_ = 0.0f;
     /* Tone beyond noon (noon: none of this runs). Delay: on the loop write.
      * Reverb: on the wet output, plus a low cut into it when bright. */

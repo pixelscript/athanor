@@ -83,8 +83,12 @@ void Drive::Init(float sr)
     gh_.Init(1.0f, k);
 
     e_k_      = 1.0f - std::exp(-1.0f / (0.08f * sr));    // 80 ms loudness window
+    e_kf_     = 1.0f - std::exp(-1.0f / (0.002f * sr));   // 2 ms, just after engaging
+    makeup_kf_ = 1.0f - std::exp(-1.0f / (0.003f * sr));  // 3 ms
+    settle_len_ = (uint32_t)(0.06f * sr);                  // 60 ms
     makeup_k_ = 1.0f - std::exp(-1.0f / (0.02f * sr));    // 20 ms gain smoothing
-    e_in_ = e_out_ = 0.0f;
+    e_in_ = e_out_ = e_inf_ = e_outf_ = 0.0f;
+    settle_ = 0;
     makeup_ = 1.0f;
     was_on_ = false;
 }
@@ -200,7 +204,8 @@ void Drive::Process(float* l, float* r, std::size_t n)
                 ch_[c].tilt.Tick(0.0f);
                 ch_[c].dc.Tick(0.0f);
             }
-            e_in_ += e_k_ * (ein - e_in_);
+            e_in_  += e_k_ * (ein - e_in_);
+            e_inf_ += e_kf_ * (ein - e_inf_);
         }
         was_on_ = false;
         return;
@@ -260,21 +265,35 @@ void Drive::Process(float* l, float* r, std::size_t n)
         }
 
         /* Loudness match: one gain for both channels. */
-        e_in_ += e_k_ * (ein - e_in_);
+        e_in_  += e_k_ * (ein - e_in_);
+        e_inf_ += e_kf_ * (ein - e_inf_);
         const bool on = (mm[0] > 1.0e-4f) || (mm[1] > 1.0e-4f);
         if (on)
         {
             if (!was_on_)
             {
-                /* Engaging: assume the drive is louder than the input until
-                 * it has been measured, so it fades up rather than blasts. */
-                e_out_  = e_in_ * (t_lvl_w_[0] > 0.5f ? 2.5f : 16.0f);
-                makeup_ = std::sqrt((e_in_ + kEnergyEps) / (e_out_ + kEnergyEps));
+                /* Engaging: start from a cautious guess (drive louder than the
+                 * input, so no blast), then measure fast (2 ms) for 60 ms. */
+                const float guess = t_lvl_w_[0] > 0.5f ? 2.5f : 16.0f;
+                e_outf_ = guess * e_inf_;
+                makeup_ = std::sqrt(1.0f / guess);
+                settle_ = settle_len_;
             }
-            e_out_ += e_k_ * (eout - e_out_);
-            const float want = Clamp(std::sqrt((e_in_ + kEnergyEps) / (e_out_ + kEnergyEps)),
-                                     kMakeupMin, kMakeupMax);
-            makeup_ += makeup_k_ * (want - makeup_);
+            if (settle_)
+            {
+                e_outf_ += e_kf_ * (eout - e_outf_);
+                const float want = Clamp(std::sqrt((e_inf_ + kEnergyEps) / (e_outf_ + kEnergyEps)),
+                                         kMakeupMin, kMakeupMax);
+                makeup_ += makeup_kf_ * (want - makeup_);
+                if (--settle_ == 0) e_out_ = (e_in_ + kEnergyEps) / (makeup_ * makeup_) - kEnergyEps;   // hand over the smoothed gain
+            }
+            else
+            {
+                e_out_ += e_k_ * (eout - e_out_);
+                const float want = Clamp(std::sqrt((e_in_ + kEnergyEps) / (e_out_ + kEnergyEps)),
+                                         kMakeupMin, kMakeupMax);
+                makeup_ += makeup_k_ * (want - makeup_);
+            }
         }
         was_on_ = on;
 

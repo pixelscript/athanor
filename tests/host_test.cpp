@@ -10,6 +10,8 @@
 #include "modfx.h"
 #include "stretch_engine.h"
 #include "shifter.h"
+#include <chrono>
+#include <algorithm>
 #include "clock_in.h"
 using namespace athanor;
 static float plate[Plate::kMemFloats], dl[Space::kDelayFloats], dr[Space::kDelayFloats];
@@ -285,6 +287,13 @@ __attribute__((destructor(300))) static void ShimmerChecks()
          Tone(p0,3,4,f0), Tone(p0,3,4,2*f0), a1, a2, a4, rp, rs);
   Check(a2 > 0.15 * a1 && a2 < 0.8 * a1 && Tone(p0,3,4,2*f0) < 0.01 * Tone(p0,3,4,f0), "shimmer: octave added, under the plate's own tone");
   Check(a4 < 0.3 * a1 && rs < 1.5 * rp, "shimmer: double octave low, overall level near the plate");
+  for (float fb : {0.3f, 0.5f, 0.7f, 1.0f}) {   // audible at every FEEDBACK, never piercing
+    auto y = ShimmerRun(1, fb, f0, 4);
+    double o1 = 0, o2 = 0;
+    for (float t : {1.0f, 2.0f, 3.0f}) { o1 += Tone(y, t, t + 1, 2 * f0) / Tone(y, t, t + 1, f0) / 3; o2 = fmax(o2, Tone(y, t, t + 1, 4 * f0) / Tone(y, t, t + 1, f0)); }
+    printf("    FEEDBACK %.1f: octave %.2f of the note (1-4 s average), second octave at most %.2f\n", fb, o1, o2);
+    Check(o1 > 0.2 && o2 < 0.35, "shimmer: octave clearly there, second octave low");
+  }
   for (int t = 1; t <= 1; t++) {
     auto y = ShimmerRun(t, 1.0f, f0, 40);
     double pk = 0; for (float v : y) pk = fmax(pk, fabs(v));
@@ -349,6 +358,148 @@ __attribute__((destructor(400))) static void StretchSkipChecks()
     printf("    pitch %.1f: energy 2.3-3 s always %.3g, resumed at 2 s %.3g; while skipped %.3g; peak after resume %.3f\n", p, ea, ec, quiet, pk);
     Check(finite && pk < 0.6 && ec > 0.5 * ea && ec < 2.0 * ea && quiet == 0.0, "stretch: resumes cleanly after skipped blocks");
   }
+  { // resuming after a long skip costs about a normal block (no walk across the skipped history)
+    StretchEngine st; st.Init(SR); st.SetPitch(0.5f);
+    const int B = 64; float l[B], r[B], ol[B], orr[B];
+    auto fill = [&](int b) { for (int i = 0; i < B; i++) { long n = (long)b * B + i; l[i] = r[i] = 0.3f * sinf(2 * (float)M_PI * 220 * n / SR); } };
+    const int skip = (int)(20 * SR / B);
+    for (int b = 0; b < skip; b++) { fill(b); st.Process(l, r, ol, orr, B, false); }
+    st.Resync();
+    std::vector<double> t;
+    for (int b = 0; b < 200; b++) {
+      fill(skip + b);
+      const auto t0 = std::chrono::steady_clock::now();
+      st.Process(l, r, ol, orr, B, true);
+      t.push_back(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    }
+    std::vector<double> rest(t.begin() + 1, t.end());
+    std::nth_element(rest.begin(), rest.begin() + rest.size() / 2, rest.end());
+    const double med = rest[rest.size() / 2];
+    printf("    resume after 20 s unheard: first block %.1f us, typical %.1f us (%.1fx)\n", t[0] * 1e6, med * 1e6, t[0] / med);
+    Check(t[0] < 5.0 * med, "stretch: resuming after a long skip has no CPU spike");
+  }
+  { // paused outright (another row 1 variant), then back: clean, and as loud as always-on
+    auto run = [&](bool pause) {
+      StretchEngine st; st.Init(SR); st.SetPitch(0.5f);
+      const int B = 64; float l[B], r[B], ol[B], orr[B]; std::vector<float> o;
+      for (int b = 0; b < (int)(4 * SR / B); b++) {
+        for (int i = 0; i < B; i++) { long n = (long)b * B + i; l[i] = r[i] = 0.3f * sinf(2 * (float)M_PI * 220 * n / SR); }
+        if (pause && b * B >= SR && b * B < 3 * SR) st.Pause(ol, orr, B);   // paused 1-3 s
+        else st.Process(l, r, ol, orr, B, true);
+        o.insert(o.end(), ol, ol + B);
+      }
+      return o; };
+    auto a = run(false), c = run(true);
+    double pk = 0; bool finite = true;
+    for (long i = (long)(3.0f * SR); i < (long)c.size(); i++) { pk = fmax(pk, fabs(c[i])); finite &= std::isfinite(c[i]); }
+    printf("    paused 1-3 s: energy 3.3-4 s %.3g (always on %.3g), peak after %.3f, silent while paused %s\n",
+           Energy(c, 3.3f, 4.0f), Energy(a, 3.3f, 4.0f), pk, Energy(c, 1.0f, 3.0f) == 0.0 ? "yes" : "no");
+    Check(finite && pk < 0.6 && Energy(c, 1.0f, 3.0f) == 0.0 &&
+          Energy(c, 3.3f, 4.0f) > 0.5 * Energy(a, 3.3f, 4.0f) && Energy(c, 3.3f, 4.0f) < 2.0 * Energy(a, 3.3f, 4.0f),
+          "stretch: pausing outright and coming back is clean");
+  }
   printf(g_fail ? "stretch render skip FAILED (%d)\n" : "stretch render skip OK\n", g_fail);
+  if (g_fail) { fflush(stdout); _exit(1); }
+}
+
+// Drive: engaging shouldn't dip (or jump) while the loudness match settles.
+__attribute__((destructor(500))) static void DriveEngageChecks()
+{
+  printf("drive engage\n");
+  const int B = 64;
+  for (int lv = 0; lv < 3; lv++)
+    for (int sd : {-1, 1})
+      for (float a : {0.1f, 0.5f}) {
+        Drive dv; dv.Init(SR);
+        float l[B], r[B]; std::vector<float> o;
+        for (int b = 0; b < (int)(1.0f * SR / B); b++) {
+          dv.SetParams(lv, b * B < SR / 2 ? 0 : sd, a, 0.5f);
+          for (int i = 0; i < B; i++) { long n = (long)b * B + i; l[i] = r[i] = 0.3f * sinf(2 * (float)M_PI * 196 * n / SR) + 0.1f * sinf(2 * (float)M_PI * 587 * n / SR); }
+          dv.Process(l, r, B); o.insert(o.end(), l, l + B);
+        }
+        auto db = [&](float t0, float t1) { return 10 * log10(Energy(o, t0, t1) / Energy(o, 0.85f, 0.95f) * (0.95f - 0.85f) / (t1 - t0)); };
+        const double first = db(0.5f, 0.51f);   // the mix fades in here, from a cautious level
+        double lo = 0, hi = -99;
+        for (float t = 0.51f; t < 0.8f; t += 0.01f) { const double d = db(t, t + 0.01f); lo = fmin(lo, d); hi = fmax(hi, d); }
+        printf("    L%d %s amount %.1f: first 10 ms %+.1f dB, then %+.1f .. %+.1f dB of settled\n", lv + 1, sd < 0 ? "analog " : "digital", a, first, lo, hi);
+        Check(first > -4.5 && lo > -2.0 && hi < 1.5, "drive engage: no lasting dip or jump while the level match settles");
+      }
+  printf(g_fail ? "drive engage FAILED (%d)\n" : "drive engage OK\n", g_fail);
+  if (g_fail) { fflush(stdout); _exit(1); }
+}
+
+// Space: cutting a tail short (fade, then clear) and cancelling a cut.
+static float pl7[Plate::kMemFloats], dl7[Space::kDelayFloats], dr7[Space::kDelayFloats], room7[Room::kMemFloats];
+__attribute__((destructor(600))) static void TailCutChecks()
+{
+  printf("tail cut\n");
+  const int B = 64;
+  // mode 0: no cut; 1: cut at 1 s (150 ms fade); 2: cut at 1 s (1 s fade), cancelled at 1.3 s;
+  // 3: no first note (a fresh reverb for the second)
+  auto run = [&](int mode, int type, bool& cleared, float& cleared_at) {
+    Space sp; sp.Init(SR, pl7, dl7, dr7); sp.UseRoomMemory(room7); sp.SetReverbType(type); sp.SetKillDry(true);
+    float l[B], r[B]; std::vector<float> o; cleared = false; cleared_at = -1;
+    for (int b = 0; b < (int)(3 * SR / B); b++) {
+      const float t = (float)b * B / SR;
+      sp.SetParams(t < 0.5f || t >= 2.0f ? -1 : 0, 1.0f, 0.97f);   // input open, closed 0.5-2 s, open again
+      if (mode && b == (int)(1.0f * SR / B)) sp.CutTails(mode == 1 ? 0.15f : 1.0f);
+      if (mode == 2 && b == (int)(1.3f * SR / B)) sp.CancelCut();
+      for (int i = 0; i < B; i++) { long n = (long)b * B + i; l[i] = r[i] = ((t < 0.3f && mode != 3) || (t >= 2.5f && t < 2.6f)) ? 0.3f * sinf(2 * (float)M_PI * 247 * n / SR) : 0.0f; }
+      sp.Process(l, r, B); o.insert(o.end(), l, l + B);
+      if (sp.TakeCleared()) { cleared = true; cleared_at = t; }
+    }
+    return o; };
+  for (int type : {0, 2}) {
+    bool c0, c1, c2, c3; float a0, a1, a2, a3;
+    auto keep = run(0, type, c0, a0), cut = run(1, type, c1, a1), canc = run(2, type, c2, a2), fresh = run(3, type, c3, a3);
+    double after = 0; for (long i = (long)(1.2f * SR); i < (long)(2.0f * SR); i++) after = fmax(after, fabs(cut[i]));
+    double step = 0; for (long i = (long)(1.0f * SR); i < (long)(1.3f * SR); i++) step = fmax(step, fabs(cut[i] - cut[i - 1]));
+    double ref = 0;  for (long i = (long)(1.0f * SR); i < (long)(1.3f * SR); i++) ref = fmax(ref, fabs(keep[i] - keep[i - 1]));
+    printf("    %s: uncut tail 1.2-2 s %.3g; cut: silent after %.3g (peak), cleared at %.2f s, largest step %.4f (uncut %.4f)\n",
+           type ? "room " : "plate", Energy(keep, 1.2f, 2.0f), after, a1, step, ref);
+    Check(Energy(keep, 1.2f, 2.0f) > 1.0 && after == 0.0, "tail cut: silent once faded");
+    Check(c1 && a1 > 1.1f && a1 < 1.45f, "tail cut: cleared within ~0.3 s");
+    Check(step <= 1.2 * ref, "tail cut: no click");
+    double diff = 0; for (long i = (long)(2.0f * SR); i < (long)(3.0f * SR); i++) diff = fmax(diff, fabs(cut[i] - fresh[i]));
+    printf("    reopened at 2 s, new note at 2.5 s: after a cut vs a fresh reverb, biggest difference %.2g\n", diff);
+    Check(diff < 1e-4, "tail cut: the reverb works again after, as if fresh");
+    double before_note = 0; for (long i = (long)(2.0f * SR); i < (long)(2.5f * SR); i++) before_note = fmax(before_note, fabs(cut[i]));
+    Check(before_note == 0.0, "tail cut: nothing stale comes back");
+    printf("    cancelled at 1.3 s: tail 1.6-2 s %.3g (uncut %.3g), cleared %s\n", Energy(canc, 1.6f, 2.0f), Energy(keep, 1.6f, 2.0f), c2 ? "yes" : "no");
+    Check(!c2 && Energy(canc, 1.6f, 2.0f) > 0.8 * Energy(keep, 1.6f, 2.0f), "tail cut: cancelling brings the tail back");
+  }
+  { // a delay tail: its lines are cleared in slices too, within ~0.6 s, then the delay is as fresh
+    bool all_zero = false;
+    auto drun = [&](bool cut, bool first, float& cleared_at) {
+      Space sp; sp.Init(SR, pl7, dl7, dr7); sp.UseRoomMemory(room7); sp.SetKillDry(true); sp.SetDelaySeconds(0.3f);
+      float l[B], r[B]; std::vector<float> o; cleared_at = -1;
+      for (int b = 0; b < (int)(3 * SR / B); b++) {
+        const float t = (float)b * B / SR;
+        sp.SetParams(t < 0.5f || t >= 2.0f ? 1 : 0, 1.0f, 0.9f);
+        if (cut && b == (int)(1.0f * SR / B)) sp.CutTails(0.15f);
+        for (int i = 0; i < B; i++) { long n = (long)b * B + i; l[i] = r[i] = ((t < 0.3f && first) || (t >= 2.5f && t < 2.6f)) ? 0.3f * sinf(2 * (float)M_PI * 247 * n / SR) : 0.0f; }
+        sp.Process(l, r, B); o.insert(o.end(), l, l + B);
+        if (sp.TakeCleared()) {
+          cleared_at = t;
+          all_zero = true;   // every buffer the Space owns must be silent now
+          for (float v : pl7) all_zero &= v == 0.0f;
+          for (float v : dl7) all_zero &= v == 0.0f;
+          for (float v : dr7) all_zero &= v == 0.0f;
+          for (float v : room7) all_zero &= v == 0.0f;
+        }
+      }
+      return o; };
+    float ca, cb;
+    auto cutd = drun(true, true, ca), fresh = drun(false, false, cb);
+    const bool zero_after_cut = all_zero;
+    double before = 0; for (long i = (long)(1.2f * SR); i < (long)(2.5f * SR); i++) before = fmax(before, fabs(cutd[i]));
+    const double ec = Energy(cutd, 2.5f, 3.0f), ef = Energy(fresh, 2.5f, 3.0f);
+    printf("    delay tail cut at 1 s: cleared at %.2f s, all memory zero: %s; new note energy %.4g vs fresh %.4g\n",
+           ca, zero_after_cut ? "yes" : "no", ec, ef);
+    Check(ca > 1.1f && ca < 1.8f, "tail cut: delay lines cleared within ~0.6 s");
+    Check(zero_after_cut && before == 0.0, "tail cut: every buffer is silent once cleared");
+    Check(ec > 0.5 * ef && ec < 2.0 * ef, "tail cut: the delay works again after");
+  }
+  printf(g_fail ? "tail cut FAILED (%d)\n" : "tail cut OK\n", g_fail);
   if (g_fail) { fflush(stdout); _exit(1); }
 }

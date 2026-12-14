@@ -176,9 +176,9 @@ not the volume.
 
 | Knob | Effect |
 |---|---|
-| SPACE CCW | **Reverb** (Dattorro plate). Turning further sends more signal in and ducks the dry. **Reverb type** in Settings (page 3): **Plate**; **Shimmer**, the plate with a soft octave fed back in, so the tail grows a halo above the note (kept under the plate's own tone, longer decays shimmer for longer); or **Room**, shorter and denser, FEEDBACK taking its decay from about 0.25 to 3 s. Switching between plate and room fades the old tail out over 100 ms, then the new reverb starts (the two never run at once, which keeps the CPU load steady). |
+| SPACE CCW | **Reverb** (Dattorro plate). Turning further sends more signal in and ducks the dry. **Reverb type** in Settings (page 3): **Plate**; **Shimmer**, the plate with an octave-up layer at about half the note's level that rings along with it (a little of the tail is pitched again for bloom, but octaves don't stack, so it never gets piercing); or **Room**, shorter and denser, FEEDBACK taking its decay from about 0.25 to 3 s. Switching between plate and room fades the old tail out over 100 ms, then the new reverb starts (the two never run at once, which keeps the CPU load steady). Once SPACE is back at noon (or row 3 is on another effect), a tail rings for up to 8 s on its own, then fades out over 1 s; if the CPU is busy (over 85%) it fades in 150 ms instead. Turning SPACE up again during the fade brings the tail back. |
 | SPACE CW | **Delay into reverb**: stereo delay with 25% cross-feed, whose echoes also feed the plate. Settings page 2 shapes it: **Delay > reverb** (fully down is a clean delay), the repeats' **tone**, **stereo** (independent, cross-feed or ping-pong) and the **free** time with no clock. |
-| FEEDBACK | In reverb mode it sets the reverb decay (small room up to near-freeze). In delay mode it sets the echo feedback (up to very long), and the reverb decay follows it more gently. |
+| FEEDBACK | In reverb mode it sets the reverb decay, from a small room up to about 6.5 s (shimmer about 8 s). In delay mode it sets the echo feedback; the reverb decay follows it more gently. Both behave as they always have up to about halfway, then bend smoothly toward their maximum, so tails never run on for long. |
 
 Snapping SPACE back to neutral **closes the sends but leaves the returns open**, so the tails ring out
 naturally. FEEDBACK keeps controlling whichever mode you used last, so you can shape a tail while
@@ -228,7 +228,18 @@ row's current variant colour. B3 doubles as a CPU meter and overrides its colour
 - **Red**: an audio block overran in the last 2 seconds (real overload; you'd hear clicks).
 - **Amber**: average load is above 80% (close to the limit).
 
+Over HostLink, `cpu.overrun.row1` (with `cpu.overrun.speed`, the Speed engine's part of it),
+`cpu.overrun.row2`, `cpu.overrun.row3` and `cpu.overrun.rest` show where the time went in the last
+block that overran (% of a block), to find what spiked.
+
 The first 3 seconds after boot are ignored.
+
+Audio runs in 128-sample blocks (2.67 ms at 48 kHz), for CPU headroom; J3's clock is polled on its
+own 4 kHz timer, so short clock pulses are still caught.
+
+To save CPU, the Speed engine is paused while row 1 is on Tape / Vinyl or Interval. Its history
+skips that time, so a tape stop engaged within a second or so of switching back to Speed can briefly
+reach audio from before the switch.
 
 ## Tuner
 
@@ -323,7 +334,7 @@ Defaults leave Athanor sounding exactly as before:
 | Free time | delay time with no clock, 50 ms ... 2.5 s | 375 ms (noon) |
 | Clock in | J3 pulses per beat: Auto (1 or 24) / 1 / 2 / 4 / 24 | Auto |
 | Hiss | tape and vinyl hiss, off ... double (crackle stays) | noon |
-| Reverb type | Plate / Shimmer (soft octave above) / Room | Plate |
+| Reverb type | Plate / Shimmer (octave layer) / Room | Plate |
 | Reverb pre-delay | 0 ... 100 ms | 12 ms |
 | Reverb tone | dark (down to ~900 Hz) ... bright (top lifted, low end cut) | noon |
 | Record | Post FX (what you hear) / Pre FX (the input, for re-amping) | Post FX |

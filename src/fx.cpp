@@ -9,7 +9,13 @@
 namespace athanor {
 
 namespace {
-constexpr float kShimGain = 1.2f;                  // octave sits under the plate's own tone
+/* Unchanged up to `knee`, then bends smoothly toward `cap` (never past it). */
+inline float SoftCap(float v, float knee, float cap)
+{
+    return v <= knee ? v : knee + (cap - knee) * std::tanh((v - knee) / (cap - knee));
+}
+constexpr float kShimGain  = 1.5f;                 // octave layer, ~half the note's level
+constexpr float kShimBloom = 0.25f;                // how much of the tail is pitched again
 constexpr float kShimLpHz = 3000.0f, kShimHpHz = 250.0f;   // loop band: dark, so octaves don't pierce
 constexpr float kShimThr  = 0.12f;                 // loop level the follower holds to
 constexpr float kShimAtk  = 0.01f, kShimRel = 0.0003f;
@@ -276,6 +282,7 @@ void Space::Init(float sr, float* plate_mem, float* dly_l, float* dly_r)
     plate_.SetDamping(0.3f);
     dl_[0].Init(dly_l, kDelayFloats);
     dl_[1].Init(dly_r, kDelayFloats);
+    dly_zero_ = kDelayFloats;   // Init zeroes the lines
     for (int i = 0; i < 2; i++)
     {
         dl_lp_[i].SetHz(5500.0f, sr);
@@ -360,23 +367,23 @@ void Space::SetParams(int side, float amount, float modifier)
 
     if (last_side_ < 0)
     {
-        rev_decay_     = 0.30f + 0.67f * modifier;   // short room → near-freeze
+        rev_decay_     = SoftCap(0.30f + 0.67f * modifier, 0.65f, 0.83f);   // as before, top capped (~6.5 s)
         t_dly_fb_      = 0.0f;
         t_dly_to_rev_  = 0.0f;
         plate_.SetDamping(0.25f + tone_off_);
     }
     else
     {
-        rev_decay_     = 0.40f + 0.45f * modifier;
-        t_dly_fb_      = 0.98f * modifier;           // very long, but never runs away
+        rev_decay_     = SoftCap(0.40f + 0.45f * modifier, 0.65f, 0.80f);
+        t_dly_fb_      = SoftCap(0.98f * modifier, 0.60f, 0.82f);   // as before to ~60%, then capped
         t_dly_to_rev_  = dly_rev_;                   // 0: clean delay
         plate_.SetDamping(0.40f + tone_off_);
     }
     plate_.SetDecay(rev_decay_);
-    shim_amt_ = kShimGain * std::sqrt(1.0f - rev_decay_);
+    shim_amt_ = kShimGain;
     if (has_room_)
     {
-        const float x = Clamp((rev_decay_ - 0.30f) / 0.67f, 0.0f, 1.0f);
+        const float x = Clamp((rev_decay_ - 0.30f) / 0.53f, 0.0f, 1.0f);
         room_.SetDecay(0.25f * std::pow(12.0f, x));   // 0.25 .. 3 s
     }
 }
@@ -431,8 +438,78 @@ void Space::SetPreDelay(float sec)
 }
 
 
+void Space::CutTails(float fade_s)
+{
+    if (cut_state_ != 0) return;
+    cut_state_ = 1;
+    cut_gain_  = 1.0f;
+    cut_dir_   = -1.0f;
+    cut_step_  = 1.0f / (fade_s * sr_ + 1.0f);
+}
+
+/* One 4 KB slice of the clear per block, small so it never adds a CPU spike
+ * (a big memset, in SDRAM especially, would also flush the cache). Delay
+ * lines already written silent are skipped. At least 128 blocks, so the
+ * caller's shimmer shifter is flushed too. */
+bool Space::ClearStep()
+{
+    struct Region { float* p; uint32_t n; uint32_t slice; };
+    const bool dly_silent = dly_zero_ >= kDelayFloats;
+    const Region regions[] = {
+        {plate_.Mem(), Plate::kMemFloats, 1024},
+        {has_room_ ? room_.Mem() : nullptr, Room::kMemFloats, 1024},
+        {dly_silent ? nullptr : dl_[0].buf, dl_[0].size, 1024},
+        {dly_silent ? nullptr : dl_[1].buf, dl_[1].size, 1024},
+        {has_pre_x_ ? pre_x_.buf : nullptr, pre_x_.size, 1024},
+    };
+    constexpr uint32_t kRegions = sizeof(regions) / sizeof(regions[0]);
+    while (clear_region_ < kRegions)
+    {
+        const Region& g = regions[clear_region_];
+        if (!g.p || clear_pos_ >= g.n) { clear_region_++; clear_pos_ = 0; continue; }
+        const uint32_t take = (g.n - clear_pos_ < g.slice) ? g.n - clear_pos_ : g.slice;
+        std::memset(g.p + clear_pos_, 0, take * sizeof(float));
+        clear_pos_ += take;
+        break;   // one slice a block
+    }
+    return clear_region_ >= kRegions && ++clear_blocks_ >= 128u;
+}
+
+void Space::FinishClear()
+{
+    plate_.ResetState();
+    if (has_room_) room_.ResetState();
+    for (int c = 0; c < 2; c++) { dl_lp_[c].z = 0.0f; dl_dc_[c].x1 = dl_dc_[c].y1 = 0.0f; dlp_z_[c][0] = dlp_z_[c][1] = dhp_z_[c] = 0.0f;
+                                  rlp_z_[c][0] = rlp_z_[c][1] = rshelf_z_[c] = 0.0f; }
+    rev_hp_.z = rhp_z_ = 0.0f;
+    shim_lp_.z = shim_hp_.z = shim_env_ = 0.0f;
+    shim_g_.v = 0.0f;
+    for (std::size_t i = 0; i < kMaxBlock; i++) shim_send_[i] = shim_ret_[i] = 0.0f;
+    xf_ = 0.0f;
+    dly_quiet_ = 0;
+    clear_region_ = clear_pos_ = clear_blocks_ = 0;
+    cut_state_ = 0;
+    cut_gain_  = 1.0f;
+    cleared_   = true;
+}
+
 void Space::Process(float* l, float* r, std::size_t n, const float* clean_l, const float* clean_r)
 {
+    if (cut_state_ == 2)
+    {
+        /* Clearing: dry only, nothing goes in, a slice of memory per block. */
+        for (std::size_t i = 0; i < n; i++)
+        {
+            const float dry = dry_.Tick(t_dry_);
+            l[i] = (clean_l ? l[i] - clean_l[i] : l[i]) * dry;
+            r[i] = (clean_r ? r[i] - clean_r[i] : r[i]) * dry;
+        }
+        for (std::size_t i = 0; i < kMaxBlock; i++) shim_send_[i] = 0.0f;
+        wet_peak_ = 0.0f;
+        if (ClearStep()) FinishClear();
+        return;
+    }
+
     float pk = 0.0f, dpk = 0.0f;
     /* Delay unused (no send, echoes died away): skip it, writing silence so
      * nothing stale comes back when it's used again. */
@@ -451,6 +528,7 @@ void Space::Process(float* l, float* r, std::size_t n, const float* clean_l, con
         {
             dl_[0].Write(0.0f);
             dl_[1].Write(0.0f);
+            if (dly_zero_ < kDelayFloats) dly_zero_++;
         }
         else
         {
@@ -507,8 +585,10 @@ void Space::Process(float* l, float* r, std::size_t n, const float* clean_l, con
                 *v[c] = x - dhp_z_[c];
             }
         }
-        dl_[0].Write(LoopClip(vl));
-        dl_[1].Write(LoopClip(vr));
+        const float wl0 = LoopClip(vl), wr0 = LoopClip(vr);
+        dl_[0].Write(wl0);
+        dl_[1].Write(wr0);
+        dly_zero_ = (wl0 == 0.0f && wr0 == 0.0f) ? (dly_zero_ < kDelayFloats ? dly_zero_ + 1u : dly_zero_) : 0u;
         dpk = std::fmax(dpk, std::fabs(yl) + std::fabs(yr));
         }
 
@@ -562,7 +642,9 @@ void Space::Process(float* l, float* r, std::size_t n, const float* clean_l, con
         if (room) room_.Tick(rin, rl, rr);
         else      plate_.Tick(pin, rl, rr);
         if (sw_gain_ < 1.0f) { rl *= sw_gain_; rr *= sw_gain_; }
-        if (blk) shim_send_[i] = 0.5f * (rl + rr);
+        /* Shimmer source: mostly what goes into the plate (one clean octave
+         * layer), plus a little of its tail for bloom, so octaves don't stack. */
+        if (blk) shim_send_[i] = rin + kShimBloom * 0.5f * (rl + rr);
         if (rtone_)
         {
             float* v[2] = {&rl, &rr};
@@ -577,8 +659,16 @@ void Space::Process(float* l, float* r, std::size_t n, const float* clean_l, con
             }
         }
 
-        const float wl = 0.6f * yl + rl;
-        const float wr = 0.6f * yr + rr;
+        float wl = 0.6f * yl + rl;
+        float wr = 0.6f * yr + rr;
+        if (cut_state_ == 1)
+        {
+            cut_gain_ += cut_dir_ * cut_step_;
+            if (cut_gain_ < 0.0f) cut_gain_ = 0.0f;
+            if (cut_gain_ >= 1.0f) { cut_gain_ = 1.0f; cut_state_ = 0; }   // cancelled
+            wl *= cut_gain_;
+            wr *= cut_gain_;
+        }
         pk = std::fmax(pk, std::fmax(std::fabs(wl), std::fabs(wr)));
         const float xl = clean_l ? l[i] - clean_l[i] : l[i];
         const float xr = clean_r ? r[i] - clean_r[i] : r[i];
@@ -587,6 +677,7 @@ void Space::Process(float* l, float* r, std::size_t n, const float* clean_l, con
     }
     wet_peak_ = pk;
     if (!dly_idle) dly_quiet_ = (dpk < 1.0e-5f) ? dly_quiet_ + 1u : 0u;
+    if (cut_state_ == 1 && cut_gain_ <= 0.0f) cut_state_ = 2;   // faded: clear from the next block
 }
 
 } // namespace athanor

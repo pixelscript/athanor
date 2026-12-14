@@ -239,6 +239,8 @@ public:
         master.uniform = m;
         if (masterW.index <= sparse_->GetOldestIndex())
             masterW = sparse_->WindowAtLatest();
+        else if (m - masterW.endTime > 8192.0)     // Athanor: far behind (render resumed):
+            masterW = sparse_->WindowAt(m);         // binary search, not a long walk
         sparse_->StepWindow(masterW, m);
         master.sparse = masterW.index;
     }

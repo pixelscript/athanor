@@ -31,7 +31,7 @@ namespace athanor {
 class StretchEngine
 {
   public:
-    static constexpr std::size_t kMaxBlock = 64;
+    static constexpr std::size_t kMaxBlock = 128;
 
     void Init(float sample_rate);
 
@@ -40,6 +40,9 @@ class StretchEngine
      *  half the cost. Rendering again re-seats the grains at "now". */
     void Process(const float* in_l, const float* in_r,
                  float* out_l, float* out_r, std::size_t n, bool render = true);
+    /** Not needed at all (another row 1 variant): nothing runs, outputs zeroed.
+     *  The history simply skips the paused time; rendering re-seats at "now". */
+    void Pause(float* out_l, float* out_r, std::size_t n);
 
     void SetStretch(float s);              // 0 = freeze, 1 = realtime, >1 = faster
     void SetSpeedLagSamples(double lag);   // speed-up: how far back each grain starts
