@@ -84,6 +84,7 @@ class Tuner
     float TargetHz(int i) const { return band_[i].f0; }
 
   private:
+    void PushChunk(const float* l, const float* r, std::size_t n);
     struct Detector
     {
         float f0 = 0.0f;

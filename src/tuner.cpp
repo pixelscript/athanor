@@ -126,6 +126,13 @@ void Tuner::Run(Detector& d, const float* mono, std::size_t n)
 
 void Tuner::Push(const float* l, const float* r, std::size_t n)
 {
+    /* The analysis works in chunks of at most 64 samples. */
+    while (n > 64) { PushChunk(l, r, 64); l += 64; r += 64; n -= 64; }
+    PushChunk(l, r, n);
+}
+
+void Tuner::PushChunk(const float* l, const float* r, std::size_t n)
+{
     const Mode mode = mode_;
     if (mode >= kNumModes) return;
     static float mono[64];

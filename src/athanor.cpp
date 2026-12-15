@@ -685,6 +685,12 @@ static hostlink::Gauge<float>    gSpeed("tape.speed", "Tape speed");
 static hostlink::Gauge<bool>     gRec("rec.active", "Recording");
 static hostlink::Gauge<uint32_t> gTake("rec.take", "Take number");
 static hostlink::Gauge<uint32_t> gDrops("rec.dropouts", "Recording dropouts");
+/* Where the time went in the last block that overran (% of a block). */
+static hostlink::Gauge<float>    gOvRow1("cpu.overrun.row1", "Overrun: row 1");
+static hostlink::Gauge<float>    gOvStretch("cpu.overrun.speed", "Overrun: row 1, Speed engine part");
+static hostlink::Gauge<float>    gOvRow2("cpu.overrun.row2", "Overrun: rows 2 and 2b");
+static hostlink::Gauge<float>    gOvRow3("cpu.overrun.row3", "Overrun: row 3 (space)");
+static hostlink::Gauge<float>    gOvRest("cpu.overrun.rest", "Overrun: everything else");
 static volatile uint32_t         overrunCount = 0;
 static volatile float            reelShown    = 1.0f;
 
@@ -693,7 +699,9 @@ enum class Flash : uint8_t { None, Started, Problem, Stopped, Dropout };
 static volatile Flash    flashKind = Flash::None;
 static volatile uint32_t flashMs   = 0;
 
-static constexpr uint16_t kBlock = 64;
+static constexpr uint16_t kBlock = 128;    // 2.67 ms
+/* Per-block steps below were tuned at 64-sample blocks; this keeps their timing. */
+static constexpr float    kBlockScale = kBlock / 64.0f;
 
 static athanor::StretchEngine stretch;
 static athanor::Shifter       shifter;      // Interval: time-locked pitch shifter
@@ -740,6 +748,7 @@ static int             intervalStep = -1;     // current Interval step 0..3 (-1 
 static float    spaceFbHeld   = 0.5f;   // reverb/delay feedback while another variant plays
 static uint32_t spaceQuiet    = 0;      // blocks of silent tail
 static bool     spaceAsleep   = false;
+static uint32_t tailBlocks    = 0;       // blocks a tail has rung with nothing going in
 static int      lastModSide[2] = {-1, -1};
 
 /* CPU meter. B3: red = an audio block overran in the last 2 s,
@@ -747,6 +756,8 @@ static int      lastModSide[2] = {-1, -1};
 static daisy::CpuLoadMeter cpu;
 static volatile float      cpuAvg      = 0.0f;
 static volatile uint32_t   overrunMs   = 0;
+static uint32_t            tRow1 = 0, tStretchEnd = 0, tRow2 = 0, tRow3 = 0, tRest = 0;   // section marks, this block
+static volatile float      ovRow1 = 0, ovStretch = 0, ovRow2 = 0, ovRow3 = 0, ovRest = 0;
 static uint32_t            blockStart  = 0;
 static float               ticksPerBlockInv = 0.0f;
 
@@ -816,6 +827,14 @@ static inline float J3NominalVolts()
     /* Same convention as the SDK's CvInput: flipped ADC, design scale. */
     const float value = 1.0f - (float)(*j3Adc) * (1.0f / 65535.0f);
     return (value - 0.5f) * (kV2VddaDesign / kV2CvInGainDesign);
+}
+
+/* J3 is polled at 4 kHz on its own timer (lowest priority; audio preempts
+ * it), so short clock pulses are caught whatever the audio block size. */
+static daisy::TimerHandle j3Timer;
+static void J3Poll(void*)
+{
+    if (j3Adc) j3Capture.Sample(J3NominalVolts() + j3Trim, daisy::System::GetTick());
 }
 /* J3: 1 or 24 pulses per beat (detected), measured across several pulses and
  * then tempo-locked, so polling jitter never reaches the delay time. */
@@ -1177,6 +1196,7 @@ static void OnPoll(uint32_t t_ms)
     {
         gCpu.Set(cpuAvg * 100.0f);
         gOverruns.Set(overrunCount);
+        gOvRow1.Set(ovRow1); gOvStretch.Set(ovStretch); gOvRow2.Set(ovRow2); gOvRow3.Set(ovRow3); gOvRest.Set(ovRest);
         gBpm.Set(clockPeriodSec > 0.0f ? 60.0f / clockPeriodSec : 0.0f);
         gPpqn.Set((uint32_t)j3Clock.Ppqn());
         gSpeed.Set(reelShown);
@@ -1382,7 +1402,7 @@ static void AudioCallback(daisy::AudioHandle::InputBuffer  in,
 
     /* J3 clock: sample the jack; a rising edge is stamped with the raw tick
      * (blockStart) for the control loop to place on its own clock. */
-    if (j3Adc) j3Capture.Sample(J3NominalVolts() + j3Trim, blockStart);
+
 
     const float    sr      = hw.SampleRate();
     const float    clk     = clockPeriodSec;
@@ -1393,6 +1413,7 @@ static void AudioCallback(daisy::AudioHandle::InputBuffer  in,
     const float*   inR = (monoCtl.Value() == 1u) ? in[0] : in[1];   // Mono input: J1 to both
 
     crash::Mark(crash::kAudioRow1);
+    tRow1 = daisy::System::GetTick();
     /* ── Row 1: tape speed (Capicola pitch) / tape + vinyl / interval ─ */
     int   tSide; float tAmt;
     SplitAmount(AmtNorm(0), tSide, tAmt);
@@ -1483,12 +1504,17 @@ static void AudioCallback(daisy::AudioHandle::InputBuffer  in,
     static float sl[kBlock], sr2[kBlock];
     static float ivMix = 0.0f;                          // 0 = Capicola, 1 = shifter
     const float  ivFrom = ivMix;
-    ivMix = Clamp(ivMix + (interval ? 1.0f : -1.0f) * (1.0f / 15.0f), 0.0f, 1.0f);
+    ivMix = Clamp(ivMix + (interval ? 1.0f : -1.0f) * (kBlockScale / 15.0f), 0.0f, 1.0f);   // ~20 ms
     const bool   shifting = (ivFrom > 0.0f) || (ivMix > 0.0f);
 
-    /* Capicola always keeps its history, but only renders when it's heard. */
-    const bool stretchHeard = wet > 1.0e-5f && (ivFrom < 1.0f || ivMix < 1.0f);
-    stretch.Process(inL, inR, wl, wr, n, stretchHeard);
+    /* Capicola: on Speed it renders all the time (kept warm: resuming cold
+     * costs a CPU spike on the module). On Interval or Tape / Vinyl it's
+     * paused outright (a quarter or more of the CPU on the module), except
+     * while its output is still fading out after a variant change. */
+    const bool stretchNeeded = (v1 == 0) || (wet > 1.0e-5f && (ivFrom < 1.0f || ivMix < 1.0f));
+    if (stretchNeeded) stretch.Process(inL, inR, wl, wr, n, true);
+    else               stretch.Pause(wl, wr, n);
+    tStretchEnd = daisy::System::GetTick();
     if (shifting) shifter.Process(inL, inR, sl, sr2, n);
     else          shifter.Feed(inL, inR, n);
     const float ivStep = (ivMix - ivFrom) / (float)n;
@@ -1506,6 +1532,7 @@ static void AudioCallback(daisy::AudioHandle::InputBuffer  in,
     }
 
     crash::Mark(crash::kAudioAge);
+    tRow2 = daisy::System::GetTick();
     age.SetHiss(2.0f * hissCtl.Value());
     age.SetParams((v1 == 1) ? tSide : 0, tAmt, mod1);
     if (age.Busy()) age.Process(bl, br, n);
@@ -1537,6 +1564,7 @@ static void AudioCallback(daisy::AudioHandle::InputBuffer  in,
     }
 
     crash::Mark(crash::kAudioSpace);
+    tRow3 = daisy::System::GetTick();
     {
         /* Tempo changes glide like tape; a new subdivision crossfades in. */
         static uint8_t lastDiv = 0xFF;
@@ -1592,14 +1620,28 @@ static void AudioCallback(daisy::AudioHandle::InputBuffer  in,
         if (v3 != 0 || sSide == 0)
         {
             /* Nothing new going in: sleep once the tail has been below
-             * -80 dB for a second. */
+             * -80 dB for a second. Tails are cut short (faded, then cleared)
+             * when the CPU is busy, or after 8 s on their own. */
             spaceQuiet = (space.WetPeak() < 1.0e-4f) ? spaceQuiet + 1u : 0u;
             if (spaceQuiet > (uint32_t)(sr / (float)kBlock)) spaceAsleep = true;
+            tailBlocks++;
+            if (!space.Cutting())
+            {
+                if (cpuAvg > 0.85f)                                   space.CutTails(0.15f);
+                else if (tailBlocks > (uint32_t)(8.0f * sr / kBlock)) space.CutTails(1.0f);
+            }
+            if (space.TakeCleared()) spaceAsleep = true;
+        }
+        else
+        {
+            tailBlocks = 0;
+            space.CancelCut();
         }
     }
     else if (killing)
         for (size_t i = 0; i < n; i++) { bl[i] -= cleanL[i]; br[i] -= cleanR[i]; }
 
+    tRest = daisy::System::GetTick();
     for (size_t i = 0; i < n; i++)
     {
         limiter.Process(bl[i], br[i]);
@@ -1631,7 +1673,7 @@ static void AudioCallback(daisy::AudioHandle::InputBuffer  in,
         if (muteGain != want || want < 1.0f)
         {
             const float from = muteGain;
-            muteGain += Clamp(want - muteGain, -0.25f, 0.25f);      // there in four blocks
+            muteGain += Clamp(want - muteGain, -0.25f * kBlockScale, 0.25f * kBlockScale);   // ~5 ms
             const float step = (muteGain - from) / (float)n;
             for (size_t i = 0; i < n; i++)
             {
@@ -1649,7 +1691,16 @@ static void AudioCallback(daisy::AudioHandle::InputBuffer  in,
     cpuAvg = cpu.GetAvgCpuLoad();
     const float    load = (float)(daisy::System::GetTick() - blockStart) * ticksPerBlockInv;
     const uint32_t ms   = daisy::System::GetNow();
-    if (load > 0.98f && ms > 3000u) { overrunMs = ms ? ms : 1u; overrunCount = overrunCount + 1u; }
+    if (load > 0.98f && ms > 3000u)
+    {
+        overrunMs = ms ? ms : 1u; overrunCount = overrunCount + 1u;
+        const uint32_t tEnd = daisy::System::GetTick();
+        ovRow1 = (float)(tRow2 - tRow1) * ticksPerBlockInv * 100.0f;
+        ovStretch = (float)(tStretchEnd - tRow1) * ticksPerBlockInv * 100.0f;
+        ovRow2 = (float)(tRow3 - tRow2) * ticksPerBlockInv * 100.0f;
+        ovRow3 = (float)(tRest - tRow3) * ticksPerBlockInv * 100.0f;
+        ovRest = (float)((tRow1 - blockStart) + (tEnd - tRest)) * ticksPerBlockInv * 100.0f;
+    }
 }
 
 /* ═════════════════════════════════════════════════════════════════════════
@@ -1760,8 +1811,9 @@ int main()
     crash::Mark(crash::kPhaserInit);
 
     /* Per-block smoothers (64-sample blocks ~ 1.33 ms). */
-    engageSm.Init(0.0f, 0.08f);     // ~17 ms
-    mixSm.Init(1.0f, 0.08f);
+    const float kSm = 1.0f - std::pow(1.0f - 0.08f, kBlockScale);   // ~17 ms, per block
+    engageSm.Init(0.0f, kSm);
+    mixSm.Init(1.0f, kSm);
 
     limiter.Init(sr);
     sdCard.Init();                      // owns volume "0:" (lazy, no disk I/O)
@@ -1772,6 +1824,7 @@ int main()
     gSpeed.Unit("x");
     debug.Watch(gCpu);   debug.Watch(gOverruns); debug.Watch(gBpm); debug.Watch(gPpqn); debug.Watch(gSpeed);
     debug.Watch(gRec);   debug.Watch(gTake);     debug.Watch(gDrops);
+    for (auto* g : {&gOvRow1, &gOvStretch, &gOvRow2, &gOvRow3, &gOvRest}) { g->Unit("%"); debug.Watch(*g); }
     host.Extend(debug);
     /* USB MIDI on the same composite device as HostLink. If it can't start,
      * everything else carries on without it. */
@@ -1779,6 +1832,17 @@ int main()
     j3Clock.Reset();
     j3Capture.SetThresholds(kClkHiV, kClkLoV);
     j3Adc = hw.seed.adc.GetPtr(kCvAdcOffset + 0u);   // J3 is the first CV input
+    {
+        daisy::TimerHandle::Config tc;
+        tc.periph     = daisy::TimerHandle::Config::Peripheral::TIM_5;
+        tc.dir        = daisy::TimerHandle::Config::CounterDir::UP;
+        tc.enable_irq = true;
+        tc.period     = 0xFFFFFFFFu;
+        j3Timer.Init(tc);
+        j3Timer.SetPeriod(j3Timer.GetFreq() / 4000u - 1u);   // 4 kHz
+        j3Timer.SetCallback(J3Poll);
+        j3Timer.Start();
+    }
     if (daisy::System::GetTickFreq() != 0u)
     {
         midiTime.Init(daisy::System::GetTickFreq(), daisy::System::GetTick());   // also J3's clock

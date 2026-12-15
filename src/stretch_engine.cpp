@@ -73,6 +73,13 @@ void StretchEngine::Init(float /*sample_rate*/)
     rec_r.ProcessBlock(z, o, kMaxBlock);
 }
 
+void StretchEngine::Pause(float* out_l, float* out_r, std::size_t n)
+{
+    if (n > kMaxBlock) n = kMaxBlock;
+    for (std::size_t i = 0; i < n; i++) out_l[i] = out_r[i] = 0.0f;
+    stale_ = true;
+}
+
 void StretchEngine::Process(const float* in_l, const float* in_r,
                             float* out_l, float* out_r, std::size_t n, bool render)
 {

@@ -64,6 +64,8 @@ class Drive
     /* Loudness matching (stereo-linked). */
     float  e_in_ = 0.0f, e_out_ = 0.0f, e_k_ = 0.0f;
     float  makeup_ = 1.0f, makeup_k_ = 0.0f;
+    float  e_inf_ = 0.0f, e_outf_ = 0.0f, e_kf_ = 0.0f, makeup_kf_ = 0.0f;   // fast, on engaging
+    uint32_t settle_ = 0, settle_len_ = 0;
     bool   was_on_ = false;
 };
 
