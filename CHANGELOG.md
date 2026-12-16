@@ -4,6 +4,18 @@ All notable changes to Athanor. Versions follow [semver](https://semver.org) and
 [release-please](https://github.com/googleapis/release-please) from Conventional Commit messages.
 The version in `version.txt` is stamped into the HostLink identity at build time.
 
+## [0.8.0](https://github.com/pixelscript/athanor/compare/v0.7.0...v0.8.0) (2026-12-15)
+
+
+### Features
+
+* bunch of fixes ([9dbefd7](https://github.com/pixelscript/athanor/commit/9dbefd77962bee1b6a87bdace34a9004b6d38052))
+
+
+### Bug Fixes
+
+* audible shimmer, Drive engage dip, shorter tails; perf: 128-sample blocks, pause Speed engine ([d03a4a9](https://github.com/pixelscript/athanor/commit/d03a4a97635a76ad7948d7d87822d7cde182d447))
+
 ## [0.7.0](https://github.com/pixelscript/athanor/compare/v0.6.0...v0.7.0) (2026-12-06)
 
 
